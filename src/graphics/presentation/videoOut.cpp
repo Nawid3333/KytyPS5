@@ -160,6 +160,10 @@ struct VideoOutColorSettings {
 	uint32_t reserved[3] = {};
 };
 
+struct VideoOutColorSpaceConversionSettings {
+	uint32_t internalData[8] = {};
+};
+
 struct VideoOutBuffers {
 	const void* data;
 	const void* metadata;
@@ -1906,6 +1910,42 @@ KYTY_SYSV_ABI int VideoOutColorSettingsSetGamma(VideoOutColorSettings* settings,
 
 KYTY_SYSV_ABI int VideoOutAdjustColor(int handle, const VideoOutColorSettings* settings) {
 	PRINT_NAME();
+
+	if (settings == nullptr) {
+		return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+	}
+
+	return DriverState().Get(handle) == nullptr ? VIDEO_OUT_ERROR_INVALID_HANDLE : OK;
+}
+
+KYTY_SYSV_ABI int VideoOutColorSpaceConversionSettingsSetSdrToHdrConversion(
+    VideoOutColorSpaceConversionSettings* settings, float luma_scale, uint32_t option,
+    uint32_t settings_size) {
+	PRINT_NAME();
+
+	if (settings_size < sizeof(VideoOutColorSpaceConversionSettings)) {
+		return VIDEO_OUT_ERROR_INVALID_VALUE;
+	}
+
+	if (settings == nullptr) {
+		return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+	}
+
+	LOGF("\t luma_scale = %f\n"
+	     "\t option     = 0x%08" PRIx32 "\n",
+	     luma_scale, option);
+
+	return OK;
+}
+
+KYTY_SYSV_ABI int
+VideoOutAdjustColorSpaceConversion(int handle, const VideoOutColorSpaceConversionSettings* settings,
+                                   uint32_t settings_size) {
+	PRINT_NAME();
+
+	if (settings_size < sizeof(VideoOutColorSpaceConversionSettings)) {
+		return VIDEO_OUT_ERROR_INVALID_VALUE;
+	}
 
 	if (settings == nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_ADDRESS;

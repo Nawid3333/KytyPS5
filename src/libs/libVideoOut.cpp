@@ -48,6 +48,8 @@ LIB_DEFINE(InitVideoOut_1) {
 	LIB_FUNC("MCJ8SkzsQxY", VideoOut::VideoOutLatencyMeasureSetStartPoint);
 	LIB_FUNC("DYhhWbJSeRg", VideoOut::VideoOutColorSettingsSetGamma);
 	LIB_FUNC("pv9CI5VC+R0", VideoOut::VideoOutAdjustColor);
+	LIB_FUNC("Yn8KT+VTZaE", VideoOut::VideoOutColorSpaceConversionSettingsSetSdrToHdrConversion);
+	LIB_FUNC("dYDAfB+cJEU", VideoOut::VideoOutAdjustColorSpaceConversion);
 	LIB_FUNC("w7Ipp9Xl7hg", VideoOut::VideoOutAllowOutputResolutionWqhdDetection);
 }
 
