@@ -132,6 +132,10 @@ void InitAgcDriver_1(Loader::SymbolDatabase *symbols);
 void InitHmd2_1(Loader::SymbolDatabase *symbols);
 }
 
+namespace Libs::LibGen5 {
+void InitVideoOut_1(Loader::SymbolDatabase *symbols);
+}
+
 namespace Libs::Graphics {
 
 template <typename Cache>
@@ -57653,6 +57657,69 @@ void CheckFlipRate() {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+void CheckColorSpaceConversion() {
+  constexpr const char *name = "ColorSpaceConversion";
+  constexpr uint32_t settings_size = 32;
+  constexpr float luma_scale = 1.0f;
+  constexpr uint32_t option = 0;
+  Config::Load({.printf_direction = Config::LogDirection::Silent});
+  Loader::SymbolDatabase symbols;
+  Libs::LibGen5::InitVideoOut_1(&symbols);
+  const auto *set_symbol =
+      symbols.FindByNid("Yn8KT+VTZaE", Loader::SymbolType::Func);
+  const auto *adjust_symbol =
+      symbols.FindByNid("dYDAfB+cJEU", Loader::SymbolType::Func);
+  Require(name, "exports", set_symbol != nullptr && adjust_symbol != nullptr,
+          "the color space conversion exports are missing");
+  const auto set_sdr_to_hdr = reinterpret_cast<int(KYTY_SYSV_ABI *)(
+      void *, float, uint32_t, uint32_t)>(set_symbol->vaddr);
+  const auto adjust =
+      reinterpret_cast<int(KYTY_SYSV_ABI *)(int, const void *, uint32_t)>(
+          adjust_symbol->vaddr);
+  std::array<uint8_t, settings_size> settings{};
+  Require(name, "settings",
+          set_sdr_to_hdr(nullptr, luma_scale, option, settings_size) ==
+                  VideoOut::VIDEO_OUT_ERROR_INVALID_ADDRESS &&
+              set_sdr_to_hdr(settings.data(), luma_scale, option,
+                             settings_size - 1) ==
+                  VideoOut::VIDEO_OUT_ERROR_INVALID_VALUE &&
+              set_sdr_to_hdr(settings.data(), luma_scale, option,
+                             settings_size) == 0,
+          "the settings address or size was checked wrongly");
+
+  Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO),
+          "SDL video init failed");
+  WindowContext window;
+  window.graphic_ctx.screen_width = 64;
+  window.graphic_ctx.screen_height = 64;
+  window.window =
+      SDL_CreateWindow(name, 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+  Require(name, "window", window.window != nullptr,
+          "hidden Vulkan window failed");
+  window.CreateVulkan();
+  auto &video_out = VideoOut::VideoOutInit(64, 64, *window.presenter);
+  auto &renderer = *window.render_context;
+  renderer.InitializeGpu(&video_out);
+
+  const int handle = VideoOut::VideoOutOpen(255, 0, 0, nullptr);
+  Require(name, "open port",
+          handle > 0 &&
+              adjust(handle, nullptr, settings_size) ==
+                  VideoOut::VIDEO_OUT_ERROR_INVALID_ADDRESS &&
+              adjust(handle, settings.data(), settings_size - 1) ==
+                  VideoOut::VIDEO_OUT_ERROR_INVALID_VALUE &&
+              adjust(handle, settings.data(), settings_size) == 0,
+          "an open port took invalid settings or refused valid ones");
+  Require(name, "closed port",
+          VideoOut::VideoOutClose(handle) == 0 &&
+              adjust(handle, settings.data(), settings_size) ==
+                  VideoOut::VIDEO_OUT_ERROR_INVALID_HANDLE,
+          "a closed port took the settings");
+  renderer.ShutdownGpu();
+  VideoOut::VideoOutShutdown();
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 void CheckPm4WaitResume(RenderContext &renderer) {
   CommandProcessor processor(renderer, 0);
 
@@ -58923,6 +58990,11 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--flip-rate-only") == 0) {
     CheckFlipRate();
+    return 0;
+  }
+  if (argc == 2 &&
+      std::strcmp(argv[1], "--color-space-conversion-only") == 0) {
+    CheckColorSpaceConversion();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--hmd2-only") == 0) {

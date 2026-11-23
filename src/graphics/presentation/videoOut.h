@@ -23,6 +23,7 @@ struct VideoOutOutputStatus;
 struct VideoOutOutputOptions;
 struct VideoOutBuffers;
 struct VideoOutColorSettings;
+struct VideoOutColorSpaceConversionSettings;
 
 class VideoOutDriver final {
 public:
@@ -107,6 +108,12 @@ KYTY_SYSV_ABI int VideoOutLatencyControlWaitBeforeInput(int handle);
 KYTY_SYSV_ABI int VideoOutLatencyMeasureSetStartPoint(int handle, uint32_t point);
 KYTY_SYSV_ABI int VideoOutColorSettingsSetGamma(VideoOutColorSettings* settings, float gamma);
 KYTY_SYSV_ABI int VideoOutAdjustColor(int handle, const VideoOutColorSettings* settings);
+KYTY_SYSV_ABI int  VideoOutColorSpaceConversionSettingsSetSdrToHdrConversion(
+    VideoOutColorSpaceConversionSettings* settings, float luma_scale, uint32_t option,
+    uint32_t settings_size);
+KYTY_SYSV_ABI int
+VideoOutAdjustColorSpaceConversion(int handle, const VideoOutColorSpaceConversionSettings* settings,
+                                   uint32_t settings_size);
 
 } // namespace Libs::VideoOut
 
