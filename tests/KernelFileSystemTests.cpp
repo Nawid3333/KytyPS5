@@ -577,6 +577,29 @@ void TestFileDescriptorFlags() {
   }
 }
 
+void TestKernelFcntl() {
+  namespace Kernel = Libs::LibKernel;
+  constexpr int GetDescriptorFlags = 1;
+  constexpr int SetDescriptorFlags = 2;
+  constexpr int CloseOnExec = 1;
+  constexpr int UnsupportedCommand = -1;
+  Loader::SymbolDatabase symbols;
+  Libs::InitLibKernel_1(&symbols);
+  const auto* symbol = symbols.Find(
+      {"SoZkxZkCHaw", "libkernel", "libkernel", Loader::SymbolType::Func});
+  Check(symbol != nullptr, "sceKernelFcntl export resolves");
+  const auto fcntl = reinterpret_cast<int (KYTY_SYSV_ABI *)(int, int, int)>(symbol->vaddr);
+  const int fd = FileSystem::KernelOpen("/dev/urandom", 0, 0);
+  Check(fd >= 3 && fcntl(fd, SetDescriptorFlags, CloseOnExec) == OK &&
+            fcntl(fd, GetDescriptorFlags, 0) == CloseOnExec,
+        "sceKernelFcntl sets and reads the close-on-exec flag");
+  Check(fcntl(fd, UnsupportedCommand, 0) == Kernel::KERNEL_ERROR_EINVAL,
+        "sceKernelFcntl reports an unsupported command as a kernel error");
+  Check(FileSystem::KernelClose(fd) == OK, "close entropy source");
+  Check(fcntl(fd, GetDescriptorFlags, 0) == Kernel::KERNEL_ERROR_EBADF,
+        "sceKernelFcntl reports a closed descriptor as a kernel error");
+}
+
 void TestSharedDescriptorTable() {
   namespace EventQueue = Libs::LibKernel::EventQueue;
   namespace Net = Libs::Network::Net;
@@ -3195,6 +3218,7 @@ int main(int argc, char** argv) {
   TestAddContent(temporary.Path());
   TestRandomDevices();
   TestFileDescriptorFlags();
+  TestKernelFcntl();
   TestSharedDescriptorTable();
   TestSessionSignalingDescriptors();
   CheckMountRoot(temporary.Path());
