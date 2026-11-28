@@ -35,6 +35,7 @@ thread_local std::string g_lab_failure;
 thread_local int         g_lab_fail_line = 0;
 thread_local std::string g_lab_note;
 thread_local std::unordered_set<uint64_t> g_lab_noted;
+thread_local bool g_lab_null_unreadable = false;
 
 bool LabFail(int line) {
 	g_lab_fail_line = line;
@@ -1142,6 +1143,10 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		}
 		const auto& image_class = specialization.images[exemplar];
 		const auto& base = program.info.images[root_index];
+		const auto* root_source = Source(program, base.source);
+		const bool indexed_table_candidates = root_source != nullptr &&
+		                                      root_source->indirect_descriptor.has_value() &&
+		                                      root_source->indirect_descriptor->sources.empty();
 		const bool storage_swizzle = base.unfiltered_access_only &&
 		    base.resource_class == ImageResourceClass::Storage;
 		const auto is_2d = [](Decoder::ImageDimension dimension) {
@@ -1196,7 +1201,8 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			const bool readable = same_coordinates ||
 			                      (is_2d(image.dimension) && is_2d(image_class.dimension)) ||
 			                      unfiltered_coordinates || prefix_coordinates;
-			if (!readable && image_class.dimension == base.dimension) {
+			if (!readable && g_lab_null_unreadable && indexed_table_candidates &&
+			    image_class.dimension == base.dimension) {
 				// Lab (#2385): an entry the root's DIM cannot read binds as null, as the draw path
 				// already does for bounded tables and heaps, instead of failing the shader.
 				const uint64_t key = (uint64_t {base.first_use_pc} << 32u) | candidate;
@@ -2279,6 +2285,10 @@ std::string LabLastMaterializationFailure() {
 
 std::string LabTakeMaterializationNote() {
 	return std::exchange(g_lab_note, {});
+}
+
+void LabAllowNullUnreadable(bool allow) {
+	g_lab_null_unreadable = allow;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR
