@@ -7,6 +7,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
+#include "graphics/host_gpu/renderer/labLoopGuard.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -2011,6 +2012,62 @@ void TestNativeDataCacheInvalidation() {
               result.program.info.coherent_buffers &&
               DisassembleSpirvBinary(result.spirv).find(" Coherent") != std::string::npos,
           "plain buffer reload lost its cache fence order or coherent visibility");
+  }
+}
+
+void TestLabLoopGuardKeepsMergeDominance() {
+  static constexpr char kModule[] = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main"
+OpExecutionMode %main OriginUpperLeft
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%u0 = OpConstant %uint 0
+%u1 = OpConstant %uint 1
+%u10 = OpConstant %uint 10
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpBranch %header
+%header = OpLabel
+%i = OpPhi %uint %u0 %entry %next %continue
+OpLoopMerge %merge %continue None
+OpBranch %body
+%body = OpLabel
+%value = OpIAdd %uint %i %u1
+%done = OpUGreaterThan %bool %value %u10
+OpBranchConditional %done %merge %continue
+%continue = OpLabel
+%next = OpIAdd %uint %value %u1
+OpBranch %header
+%merge = OpLabel
+%use = OpIAdd %uint %value %u1
+OpReturn
+OpFunctionEnd
+)";
+  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
+  std::vector<uint32_t> words;
+  if (!tools.Assemble(kModule, &words)) {
+    std::fprintf(stderr, "lab loop guard: test module does not assemble\n");
+    std::abort();
+  }
+  CheckSpirvBinaryValidates(words);
+  std::vector<std::string> report;
+  std::string error;
+  const auto guarded = Libs::Graphics::Lab::GuardLoops(
+      words, Libs::Graphics::Lab::LoopGuardCap, 0x100000000ull, &report, &error);
+  if (guarded.empty()) {
+    std::fprintf(stderr, "lab loop guard refused the loop: %s\n", error.c_str());
+    std::abort();
+  }
+  CheckSpirvBinaryValidates(guarded);
+  if (std::none_of(report.begin(), report.end(), [](const std::string &line) {
+        return line.find("kill on cap") != std::string::npos;
+      })) {
+    std::fprintf(stderr, "lab loop guard: the unconditional header was not guarded with a kill\n");
+    std::abort();
   }
 }
 
@@ -13663,6 +13720,7 @@ int main() {
   TestSopkCompareImmediateExtension();
   TestNativeDataCacheInvalidation();
   TestNativeStoreCompletion();
+  TestLabLoopGuardKeepsMergeDominance();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxClass();
   TestVopcCmpxClassF16Decoder();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxLtU16();

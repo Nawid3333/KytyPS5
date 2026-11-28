@@ -157,10 +157,17 @@ void EmitMeshEntryPoint(EmitterState& state) {
 	                          state.mesh_guest_func);
 	// All guest waves finish before the uniform Vulkan allocation and output stores.
 	EmitBarrier(state);
-	const auto vertices   = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
-	                                 TypeU32(state), ConstantU32(state, 0));
-	const auto primitives = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
-	                                 TypeU32(state), ConstantU32(state, 1));
+	// Lab (#2321): the guest's counts, clamped to the declared OutputVertices/OutputPrimitivesEXT.
+	const auto vertices = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(
+	    state,
+	    MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup, TypeU32(state),
+	             ConstantU32(state, 0)),
+	    ConstantU32(state, state.input_info.vertex->mesh.max_vertices));
+	const auto primitives = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(
+	    state,
+	    MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup, TypeU32(state),
+	             ConstantU32(state, 1)),
+	    ConstantU32(state, state.input_info.vertex->mesh.max_primitives));
 	state.builder.AddFunction(spv::OpSetMeshOutputsEXT, vertices,
 	                          primitives); // OpSetMeshOutputsEXT
 	for (uint32_t half = 0; half < state.lane_count; half++) {

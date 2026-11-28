@@ -24,6 +24,7 @@ constexpr uint32_t kSpirvMagic = 0x07230203u;
 constexpr uint32_t kOpUndef = 1;
 constexpr uint32_t kOpExtension = 10;
 constexpr uint32_t kOpMemoryModel = 14;
+constexpr uint32_t kOpEntryPoint = 15;
 constexpr uint32_t kOpCapability = 17;
 constexpr uint32_t kOpTypeBool = 20;
 constexpr uint32_t kOpTypeInt = 21;
@@ -49,6 +50,7 @@ constexpr uint32_t kOpLabel = 248;
 constexpr uint32_t kOpBranch = 249;
 constexpr uint32_t kOpBranchConditional = 250;
 constexpr uint32_t kOpSwitch = 251;
+constexpr uint32_t kOpKill = 252;
 
 constexpr uint32_t kTypeOpcodeFirst = 19;
 constexpr uint32_t kTypeOpcodeLast = 39;
@@ -61,6 +63,7 @@ constexpr uint32_t kCapabilityInt64 = 11;
 constexpr uint32_t kCapabilityPhysicalStorageBuffer = 5347;
 constexpr uint32_t kAddressingPhysicalStorageBuffer64 = 5348;
 constexpr uint32_t kStorageClassFunction = 7;
+constexpr uint32_t kExecutionModelFragment = 4;
 constexpr uint32_t kStorageClassPhysicalStorageBuffer = 5349;
 
 constexpr char kExtension[] = "SPV_KHR_physical_storage_buffer";
@@ -476,6 +479,31 @@ std::vector<uint32_t> GuardLoops(std::span<const uint32_t> words, uint32_t cap, 
         uint32_t cont;
     };
 
+    // A new header->merge edge would bypass body definitions that merge-block instructions use
+    // (spirv-val: "does not dominate its use"). Fragment shaders stop the invocation instead.
+    bool fragment = false;
+    for (const Inst& inst : module.globals) {
+        if (Opcode(inst) == kOpEntryPoint && inst.size() > 1 && inst[1] == kExecutionModelFragment) {
+            fragment = true;
+        }
+    }
+    const auto kill_block = [&](uint32_t label, uint32_t g) {
+        const uint32_t p_mask = module.NewId();
+        const uint32_t p_count = module.NewId();
+        const uint32_t r_or = module.NewId();
+        const uint32_t r_add = module.NewId();
+        const uint32_t c_bit = module.Constant(t_uint, {1u << LoopBit(g)});
+        Block stop;
+        stop.label = label;
+        stop.insts.push_back(Make(kOpLabel, {label}));
+        stop.insts.push_back(Make(kOpConvertUToPtr, {t_ptr_psb, p_mask, c_mask_address}));
+        stop.insts.push_back(Make(kOpAtomicOr, {t_uint, r_or, p_mask, c_one, c_zero, c_bit}));
+        stop.insts.push_back(Make(kOpConvertUToPtr, {t_ptr_psb, p_count, c_count_address}));
+        stop.insts.push_back(Make(kOpAtomicIAdd, {t_uint, r_add, p_count, c_one, c_zero, c_one}));
+        stop.insts.push_back(Make(kOpKill, {}));
+        return stop;
+    };
+
     size_t loop_index = 0;
     for (Function& function : module.functions) {
         std::vector<Block>& blocks = function.blocks;
@@ -551,8 +579,12 @@ std::vector<uint32_t> GuardLoops(std::span<const uint32_t> words, uint32_t cap, 
             }
         }
 
-        for (const LoopInfo& loop : loops) {
+        std::vector<Block> stops;
+        // Last loop first: a check block inserted after a header shifts only later blocks.
+        for (auto loop_it = loops.rbegin(); loop_it != loops.rend(); ++loop_it) {
+            const LoopInfo& loop = *loop_it;
             std::vector<Inst>& insts = blocks[loop.block].insts;
+            const char* how = "";
             const uint32_t v_old = module.NewId();
             const uint32_t v_new = module.NewId();
             const uint32_t over = module.NewId();
@@ -567,7 +599,32 @@ std::vector<uint32_t> GuardLoops(std::span<const uint32_t> words, uint32_t cap, 
             if (term_op == kOpBranch) {
                 if (insts.back().size() < 2) return Refuse(error, "OpBranch without a target label");
                 const uint32_t target = insts.back()[1];
-                if (target != loop.merge) {
+                if (target != loop.merge && fragment && target != loop.cont) {
+                    // The header keeps one successor; a new selection header picks stop or body.
+                    const uint32_t check_label = module.NewId();
+                    const uint32_t stop_label = module.NewId();
+                    const uint32_t header_label = blocks[loop.block].label;
+                    insts.back() = Make(kOpBranch, {check_label});
+                    auto tit = by_label.find(target);
+                    if (tit == by_label.end()) return Refuse(error, "header target block is missing");
+                    std::vector<Inst>& target_insts = blocks[tit->second].insts;
+                    const size_t target_phis = AfterPhis(target_insts);
+                    for (size_t index = 1; index < target_phis; ++index) {
+                        Inst& phi = target_insts[index];
+                        for (size_t slot = 4; slot < phi.size(); slot += 2) {
+                            if (phi[slot] == header_label) phi[slot] = check_label;
+                        }
+                    }
+                    Block check;
+                    check.label = check_label;
+                    check.insts.push_back(Make(kOpLabel, {check_label}));
+                    check.insts.push_back(Make(kOpSelectionMerge, {target, kSelectionControlNone}));
+                    check.insts.push_back(Make(kOpBranchConditional, {over, stop_label, target}));
+                    blocks.insert(blocks.begin() + static_cast<std::ptrdiff_t>(loop.block) + 1, std::move(check));
+                    by_label = BuildByLabel(blocks);
+                    stops.push_back(kill_block(stop_label, loop.g));
+                    how = ", kill on cap";
+                } else if (target != loop.merge) {
                     insts.back() = Make(kOpBranchConditional, {over, loop.merge, target});
                     auto mit = by_label.find(loop.merge);
                     if (mit == by_label.end()) return Refuse(error, "merge block is missing");
@@ -611,7 +668,7 @@ std::vector<uint32_t> GuardLoops(std::span<const uint32_t> words, uint32_t cap, 
             lines.push_back("loop " + std::to_string(loop.g) + " header %" +
                             std::to_string(blocks[loop.block].label) + " merge %" +
                             std::to_string(loop.merge) + " continue %" + std::to_string(loop.cont) +
-                            ": guarded, bit " + std::to_string(LoopBit(loop.g)));
+                            ": guarded, bit " + std::to_string(LoopBit(loop.g)) + how);
         }
 
         for (const LoopInfo& loop : loops) {
@@ -669,6 +726,8 @@ std::vector<uint32_t> GuardLoops(std::span<const uint32_t> words, uint32_t cap, 
             }
         }
 
+        for (Block& stop : stops) blocks.push_back(std::move(stop));
+
         std::vector<Inst>& entry = blocks[0].insts;
         size_t at = 1;
         while (at < entry.size() && Opcode(entry[at]) == kOpVariable) at += 1;
@@ -691,8 +750,9 @@ namespace Libs::Graphics::Lab {
 
 namespace {
 
-constexpr std::array<uint64_t, 4> GuardedShaders = {0xb37644325c6f10c6ull, 0x0dcde952329c979full,
-                                                    0xcb0022ea5c2fc0cdull, 0x3e0139723a1fb10full};
+constexpr std::array<uint64_t, 5> GuardedShaders = {0xb37644325c6f10c6ull, 0x0dcde952329c979full,
+                                                    0xcb0022ea5c2fc0cdull, 0x3e0139723a1fb10full,
+                                                    0xc932a6d991d896a3ull};
 
 } // namespace
 

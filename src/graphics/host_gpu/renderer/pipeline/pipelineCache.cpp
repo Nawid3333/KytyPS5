@@ -43,6 +43,7 @@ namespace Libs::Graphics {
 
 namespace ShaderRecompiler::IR {
 std::string LabLastMaterializationFailure();
+std::string LabTakeMaterializationNote();
 } // namespace ShaderRecompiler::IR
 
 namespace {
@@ -51,6 +52,12 @@ thread_local uint64_t g_lab_shader_hash = 0;
 void LabMaterializeExit() {
 	EXIT("[lab-2385] shader resource materialization failed: shader=0x%016" PRIx64 " %s\n", g_lab_shader_hash,
 	     ShaderRecompiler::IR::LabLastMaterializationFailure().c_str());
+}
+
+void LabMaterializeNote() {
+	if (auto note = ShaderRecompiler::IR::LabTakeMaterializationNote(); !note.empty()) {
+		Log::WriteToConsoleAndLog(fmt::format("[lab-2385] shader=0x{:016x}:\n{}", g_lab_shader_hash, note));
+	}
 }
 } // namespace
 
@@ -231,6 +238,7 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 	                                                    specialization)) {
 		LabMaterializeExit();
 	}
+	LabMaterializeNote();
 	for (auto& candidate: modules) {
 		const auto& layout = candidate.info.bindings;
 		if (layout.push_data_start_dword !=
@@ -403,6 +411,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		    program.resource_plan, runtime, program.resources, program.specialization)) {
 		LabMaterializeExit();
 	}
+		LabMaterializeNote();
 	} else if (source_changed) {
 		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data)) {

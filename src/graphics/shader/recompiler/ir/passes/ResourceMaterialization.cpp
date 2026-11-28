@@ -15,6 +15,7 @@
 #include <functional>
 #include <numeric>
 #include <unordered_set>
+#include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -32,6 +33,8 @@ constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
 thread_local std::string g_lab_failure;
 thread_local int         g_lab_fail_line = 0;
+thread_local std::string g_lab_note;
+thread_local std::unordered_set<uint64_t> g_lab_noted;
 
 bool LabFail(int line) {
 	g_lab_fail_line = line;
@@ -1190,6 +1193,29 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    is_1d_or_2d(image_class.dimension);
 			const bool prefix_coordinates =
 			    leading_coordinates && leading(image.dimension, snapshot.images[candidate]);
+			const bool readable = same_coordinates ||
+			                      (is_2d(image.dimension) && is_2d(image_class.dimension)) ||
+			                      unfiltered_coordinates || prefix_coordinates;
+			if (!readable && image_class.dimension == base.dimension) {
+				// Lab (#2385): an entry the root's DIM cannot read binds as null, as the draw path
+				// already does for bounded tables and heaps, instead of failing the shader.
+				const uint64_t key = (uint64_t {base.first_use_pc} << 32u) | candidate;
+				if (g_lab_noted.insert(key).second) {
+					g_lab_note += fmt::format(
+					    "[lab-2385] indirect image table at pc 0x{:08x}: c{} (dim {}) cannot be read by the root "
+					    "(dim {}), bound as null\n",
+					    base.first_use_pc, candidate, static_cast<int>(image.dimension),
+					    static_cast<int>(base.dimension));
+				}
+				snapshot.images[candidate].dwords.fill(0u);
+				image.numeric_class     = image_class.numeric_class;
+				image.dimension         = image_class.dimension;
+				image.mip_count         = image_class.mip_count;
+				image.conversion_format = image_class.conversion_format;
+				image.shader_swizzle    = image_class.shader_swizzle;
+				image.cube              = image_class.cube;
+				continue;
+			}
 			if ((!same_coordinates && !(is_2d(image.dimension) && is_2d(image_class.dimension)) &&
 			     !unfiltered_coordinates && !prefix_coordinates) ||
 			    image.conversion_format != image_class.conversion_format ||
@@ -2249,6 +2275,10 @@ bool LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan) {
 
 std::string LabLastMaterializationFailure() {
 	return g_lab_failure;
+}
+
+std::string LabTakeMaterializationNote() {
+	return std::exchange(g_lab_note, {});
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR
