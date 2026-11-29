@@ -252,6 +252,15 @@ bool BufferWriteOverlaps(const BufferResource& resource, const DescriptorValue& 
 	});
 }
 
+uint64_t ProvenRawIndexedEnd(const ShaderBufferResource& descriptor, bool indexed,
+                             const BufferResource& resource) {
+	if (!indexed || resource.formatted || descriptor.OutOfBounds() != 3u ||
+	    descriptor.Stride() == 0u || resource.max_index == UINT32_MAX)
+		return 0u;
+	const auto end = uint64_t {resource.max_index} * descriptor.Stride() + resource.max_byte_extent;
+	return end <= descriptor.GetSize() ? end : 0u;
+}
+
 bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferResource& resource) {
 	ShaderBufferResource descriptor;
 	if (!DecodeBufferDescriptor(value, descriptor)) return false;
@@ -261,8 +270,9 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 		value.dwords.fill(0u);
 		return true;
 	}
+	const auto raw_indexed_end = ProvenRawIndexedEnd(descriptor, indexed, resource);
 	if (descriptor.SwizzleEnabled() || descriptor.AddTid() ||
-	    descriptor.OutOfBounds() != (indexed ? 0u : 3u)) {
+	    (descriptor.OutOfBounds() != (indexed ? 0u : 3u) && raw_indexed_end == 0u)) {
 		return SpecializationFail(fmt::format(
 		    "indirect buffers require exact linear index or byte bounds: "
 		    "descriptor={:08x},{:08x},{:08x},{:08x} swizzle={} add_tid={} oob={} "
@@ -300,6 +310,9 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 		    (descriptor.Stride() & (alignment - 1u)) != 0u ||
 		    (descriptor.Base48() & (alignment - 1u)) != 0u)
 			return SpecializationFail("indirect formatted buffers require aligned full-format records");
+	} else if (raw_indexed_end != 0u) {
+		value.dwords[2] = static_cast<uint32_t>((raw_indexed_end + descriptor.Stride() - 1u) /
+		                                        descriptor.Stride());
 	} else if ((!indexed && descriptor.Stride() != 1u) ||
 	           (indexed && resource.max_byte_extent != 1u &&
 	            (descriptor.Stride() < resource.max_byte_extent || (descriptor.Stride() & 3u) != 0u))) {

@@ -7732,7 +7732,7 @@ void TestGuardedCarriedBufferKey() {
 
 void TestPackedScalarBufferSelection() {
   const auto make = [](uint32_t shift_mask = 24u, bool cycle = false, uint32_t store_offset = 0u,
-                       bool byte_store = false) {
+                       bool byte_store = false, bool masked_index = false) {
     auto fixture = std::make_unique<Fixture>();
     auto& f = *fixture;
     auto* entry = f.block;
@@ -7766,8 +7766,9 @@ void TestPackedScalarBufferSelection() {
           f.AddMemory({.kind = ResourceKind::ScalarAddress, .offset = component * 4u,
                        .component_index = component, .component_count = 4u}, 0x2b4u));
     }
+    const auto index = masked_index ? f.Emit(ValueOpcode::BitwiseAnd32, {lane, Value(63u)}) : lane;
     f.Emit(ValueOpcode::StoreBufferU32,
-           {f.Buffer(descriptor), lane, Value(0u), Value(0u), Value(42u), Value(true)},
+           {f.Buffer(descriptor), index, Value(0u), Value(0u), Value(42u), Value(true)},
            f.AddMemory({.kind = ResourceKind::Buffer, .offset = store_offset, .idxen = true}, 0x2c8u));
     if (byte_store)
       f.Emit(ValueOpcode::StoreBufferU32,
@@ -7827,6 +7828,23 @@ void TestPackedScalarBufferSelection() {
   memory.words[17] = 4u << 16u;
   memory.words[19] |= 3u << 28u;
   Check(!materialize(), "indexed DWORD write accepted raw byte bounds");
+  auto masked = make(24u, false, 0u, false, true);
+  masked->PlanAndTrack();
+  const auto masked_plan = ExtractResourcePlan(masked->program);
+  const auto masked_records = [&] {
+    if (!MaterializeResources(masked_plan, runtime, snapshot, specialization)) return UINT32_MAX;
+    const auto found = std::ranges::find(snapshot.buffers, memory.words[16],
+                                         [](const DescriptorValue& value) { return value.dwords[0]; });
+    return found == snapshot.buffers.end() ? 0u : found->dwords[2];
+  };
+  Check(masked_plan.info.buffers[0].max_index == 63u && masked_records() == 64u,
+        "raw indexed DWORD write did not bind exactly its proven index range");
+  memory.words[17] = 1u << 16u;
+  Check(masked_records() == 67u, "raw byte-stride indexed write did not bind its proven byte range");
+  memory.words[18] = 66u;
+  Check(masked_records() == UINT32_MAX, "raw indexed write accepted a proven range past NumRecords");
+  memory.words[17] = 4u << 16u;
+  memory.words[18] = 14400u;
   for (auto bad : {0u, 1u, 2u}) {
     auto invalid = make(bad == 0u ? 28u : 24u, bad == 1u, bad == 2u ? 2u : 0u);
     CheckFatal([&] { invalid->PlanAndTrack(); }, "not a valid runtime value",

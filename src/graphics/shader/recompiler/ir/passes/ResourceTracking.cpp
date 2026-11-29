@@ -4287,10 +4287,20 @@ private:
 		return bound->source;
 	}
 
-	uint32_t AddBuffer(uint32_t source, const MemoryInfo& memory, ValueOpcode op, uint32_t pc) {
+	uint32_t IndexMaximum(const Inst& inst, const MemoryInfo& memory) const {
+		if (!memory.idxen) return 0u;
+		uint32_t soffset;
+		if (memory.offen || inst.NumArgs() < 4u || !ImmediateU32(inst.Arg(3), soffset) ||
+		    soffset != 0u)
+			return UINT32_MAX;
+		return SelectorMaximum(inst.Arg(1));
+	}
+
+	uint32_t AddBuffer(uint32_t source, const MemoryInfo& memory, ValueOpcode op, uint32_t pc,
+	                   uint32_t max_index) {
 		for (uint32_t i = 0; i < m_info.buffers.size(); i++) {
 			if (m_info.buffers[i].source == source) {
-				Merge(m_info.buffers[i], memory, op, pc);
+				Merge(m_info.buffers[i], memory, op, pc, max_index);
 				return i;
 			}
 		}
@@ -4300,18 +4310,19 @@ private:
 		BufferResource resource;
 		resource.source       = source;
 		resource.first_use_pc = pc;
-		Merge(resource, memory, op, pc);
+		Merge(resource, memory, op, pc, max_index);
 		m_info.buffers.push_back(resource);
 		return static_cast<uint32_t>(m_info.buffers.size() - 1);
 	}
 
 	static void Merge(BufferResource& resource, const MemoryInfo& memory, ValueOpcode op,
-	                  uint32_t pc) {
+	                  uint32_t pc, uint32_t max_index) {
 		const auto access        = BufferAccessOf(op);
 		const bool atomic        = access == BufferAccess::Atomic;
 		const bool write         = access == BufferAccess::Write || atomic;
 		resource.first_use_pc    = std::min(resource.first_use_pc, pc);
 		resource.max_byte_extent = std::max(resource.max_byte_extent, ByteExtent(memory));
+		resource.max_index       = std::max(resource.max_index, max_index);
 		resource.read            = resource.read || !write || atomic;
 		resource.written         = resource.written || write;
 		resource.atomic          = resource.atomic || atomic;
@@ -4484,7 +4495,7 @@ private:
 					     "requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, or formatted DWORD load");
 				}
 			}
-			resource = AddBuffer(source, memory, op, flags.pc);
+			resource = AddBuffer(source, memory, op, flags.pc, IndexMaximum(inst, memory));
 			if (resource == UINT32_MAX) {
 				Fail(flags.pc, "buffer resource limit exceeded");
 			}
