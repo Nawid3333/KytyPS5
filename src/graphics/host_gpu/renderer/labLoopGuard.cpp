@@ -750,15 +750,19 @@ namespace Libs::Graphics::Lab {
 
 namespace {
 
-constexpr std::array<uint64_t, 5> GuardedShaders = {0xb37644325c6f10c6ull, 0x0dcde952329c979full,
+constexpr std::array<uint64_t, 6> GuardedShaders = {0xb37644325c6f10c6ull, 0x0dcde952329c979full,
                                                     0xcb0022ea5c2fc0cdull, 0x3e0139723a1fb10full,
-                                                    0xc932a6d991d896a3ull};
+                                                    0xc932a6d991d896a3ull, 0x3c3f6c433c676d9eull};
 
 } // namespace
 
+bool IsGuardedShader(uint64_t hash) {
+	return std::find(GuardedShaders.begin(), GuardedShaders.end(), hash) != GuardedShaders.end();
+}
+
 vk::ShaderModule CompileGuardedSPV(std::span<const uint32_t> spirv, vk::Device device, uint64_t hash) {
 	const uint64_t address = DeviceLossDiag::LoopGuardAddress();
-	if (address == 0 || std::find(GuardedShaders.begin(), GuardedShaders.end(), hash) == GuardedShaders.end()) {
+	if (address == 0 || !IsGuardedShader(hash)) {
 		return CompileSPV(spirv, device);
 	}
 	std::vector<std::string> report;
