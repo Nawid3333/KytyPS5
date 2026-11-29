@@ -4,6 +4,7 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
+#include "common/logging/log.h"
 #include "loader/systemContent.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fmt/format.h>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -464,6 +466,7 @@ constexpr int      NOT_AVAILABLE             = static_cast<int>(0x8a8a0012u);
 constexpr int      INVALID_SHARED_RESOURCES  = static_cast<int>(0x8a8a0014u);
 constexpr int      TOO_MANY_SHARED_RESOURCES = static_cast<int>(0x8a8a0015u);
 constexpr uint64_t SHARED_BLOCK_COUNT        = 123;
+constexpr uint64_t SHARED_BLOCK_PIXELS       = uint64_t {7680} * 4320;
 constexpr uint32_t DISPATCH_DWORDS           = 0x800;
 
 struct SharedParameters {
@@ -615,6 +618,11 @@ int KYTY_SYSV_ABI Initialize() {
 	return OK;
 }
 
+uint64_t Mfsr2SharedBlockCount(const SharedParameters* params) {
+	const uint64_t pixels = uint64_t {params->max_width} * params->max_height;
+	return std::max<uint64_t>(1, (SHARED_BLOCK_COUNT * pixels + SHARED_BLOCK_PIXELS - 1) / SHARED_BLOCK_PIXELS);
+}
+
 int KYTY_SYSV_ABI GetSharedRequirements(MemoryRequirements* out, const SharedParameters* params) {
 	std::lock_guard lock(g_mutex);
 	if (!g_initialized) {
@@ -623,7 +631,11 @@ int KYTY_SYSV_ABI GetSharedRequirements(MemoryRequirements* out, const SharedPar
 	if (const int error = CheckSharedParameters(out, params); error != OK) {
 		return error;
 	}
-	*out = {MEMORY_BLOCK_SIZE, MEMORY_BLOCK_SIZE, SHARED_BLOCK_COUNT};
+	const uint64_t count = Mfsr2SharedBlockCount(params);
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[lab-2425] Psml mfsr2 GetSharedRequirements max {}x{} profile {} -> {} blocks of 0x{:x} (main: 123)\n",
+	    params->max_width, params->max_height, params->memory.profile, count, MEMORY_BLOCK_SIZE));
+	*out = {MEMORY_BLOCK_SIZE, MEMORY_BLOCK_SIZE, count};
 	return OK;
 }
 
@@ -638,7 +650,11 @@ int KYTY_SYSV_ABI CreateSharedResources(void** out, const SharedParameters* para
 	if (const int error = CheckSharedParameters(out, params); error != OK) {
 		return error;
 	}
-	if (params->reserved != 0 || params->memory.block_count != SHARED_BLOCK_COUNT) {
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[lab-2425] Psml mfsr2 CreateSharedResources max {}x{} blocks {} expected {} reserved {}\n",
+	    params->max_width, params->max_height, params->memory.block_count, Mfsr2SharedBlockCount(params),
+	    params->reserved));
+	if (params->reserved != 0 || params->memory.block_count != Mfsr2SharedBlockCount(params)) {
 		return INVALID_PARAMETER;
 	}
 	g_shared = true;
