@@ -381,6 +381,20 @@ void TestInvariantIndirectImageMaterialization(bool nested) {
             snapshot.flattened_srt[mapping + 17u] == 2u &&
             snapshot.specialization_reads == std::vector<std::pair<uint64_t, uint64_t>>{{0x2000u, 144u}},
         "dense image mapping lost its null slot, trimmed length or coherent read dependency");
+  {
+    auto fmask_memory = memory;
+    auto fmask_runtime = runtime;
+    fmask_runtime.userdata = &fmask_memory;
+    auto fmask = descriptor;
+    fmask[1] = static_cast<uint32_t>(Libs::Graphics::Prospero::BufferFormat::kFmask8_S2_F1) << 20u;
+    std::copy(fmask.begin(), fmask.end(), fmask_memory.words.begin() + (0x1000u + 64u) / 4u);
+    ResourceSnapshot fmask_snapshot;
+    ResourceSpecialization fmask_specialization;
+    Check(MaterializeResources(plan, fmask_runtime, fmask_snapshot, fmask_specialization) &&
+              std::ranges::none_of(fmask_snapshot.images,
+                                   [&](const auto &image) { return image.dwords == fmask; }),
+          "a sampled image table bound its FMASK candidate instead of reading it as null");
+  }
   for (const uint32_t stride : {1u, 2u}) {
     auto subdword = MakeIndirectImageFixture(false, stride, 0u, 0u, nested);
     subdword->PlanAndTrack();

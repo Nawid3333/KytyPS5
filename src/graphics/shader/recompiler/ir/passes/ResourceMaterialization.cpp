@@ -1867,7 +1867,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			        specialization.images, [&](DescriptorValue& value) {
 				        // A broad heap also contains resources for other typed image operations.
 				        // A sample of a T# whose channels all select 0 reads 0 at any address.
+				        const auto format =
+				            static_cast<Prospero::BufferFormat>((value.dwords[1] >> 20u) & 0x1ffu);
 				        if (NullImageDescriptor(value) || !ValidImageDescriptor(value, image.r128) ||
+				            (image.resource_class == ImageResourceClass::Sampled &&
+				             Prospero::IsFmaskTextureFormat(format)) ||
 				            (image.sample_access_only && !image.depth_compare &&
 				             DescriptorImageSwizzle(value) == 0u) ||
 				            (bounded_table && DescriptorDimension(value, image.dimension) != image.dimension))
