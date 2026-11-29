@@ -53620,6 +53620,20 @@ void CheckImageTransitionState(RenderContext &renderer) {
 }
 
 void CheckDepthTextureEncoding() {
+  const ShaderTextureResource min_lod_warning{{
+      0x1436fb00u,
+      0xc1600000u,
+      0x0167c27fu,
+      0xd1800924u,
+      0x00000001u,
+      0x00005400u,
+      0x00000000u,
+      0x00000008u,
+  }};
+  Require("DepthTextureEncoding", "min-LOD warning threshold",
+          min_lod_warning.MinLodWarn5() == 0x54u && IsSupportedDepthTextureEncoding(min_lod_warning),
+          "a depth texture with a min-LOD warning threshold was rejected");
+
   const ShaderTextureResource disabled_sampler_tweaks{{
       0x05135600u,
       0xc1600000u,

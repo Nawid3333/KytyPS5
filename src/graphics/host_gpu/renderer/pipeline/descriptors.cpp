@@ -153,6 +153,7 @@ static bool IsCanonicalTextureEncoding(const ShaderTextureResource& descriptor, 
 	const uint32_t     field4_expected = descriptor.Depth() | (descriptor.BaseArray5() << 16u);
 	const uint32_t     field5_expected = (static_cast<uint32_t>(descriptor.PerfMod5()) << 20u) |
 	                                     (uint32_t {descriptor.MipStatsCntEn()} << 25u) |
+	                                     (static_cast<uint32_t>(descriptor.MinLodWarn5()) << 8u) |
 	                                     (static_cast<uint32_t>(descriptor.MaxMip()) << 4u);
 	if ((descriptor.fields[1] & field1_reserved_mask) != 0 ||
 	    (descriptor.fields[2] & field2_reserved_mask) != 0 || descriptor.fields[3] != field3_expected) {
