@@ -686,14 +686,28 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			}
 			std::printf("\n");
 		}
-		if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
-			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
-			std::printf("stack:");
-			for (int i = 0; i < 32; i++) {
-				std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
-			}
-			std::printf("\n");
+		constexpr size_t stack_start_offset = 128;
+		constexpr size_t stack_max_words = 48;
+		constexpr size_t stack_word_size = 8;
+		const auto stack_start = info->rsp - stack_start_offset;
+		size_t stack_words = stack_max_words;
+		while (stack_words > 0 && !IsReadableRange(stack_start, stack_words * stack_word_size)) {
+			--stack_words;
 		}
+		std::printf("stack (%zu words):", stack_words);
+		if (stack_words > 0) {
+			const auto* stack = reinterpret_cast<const uint64_t*>(stack_start);
+			for (size_t i = 0; i < stack_words; i++) {
+				if (i % 4 == 0) {
+					const auto offset = static_cast<int64_t>(i * stack_word_size) -
+					                    static_cast<int64_t>(stack_start_offset);
+					std::printf("\nrsp%s0x%zx:", offset < 0 ? "-" : "+",
+					            static_cast<size_t>(offset < 0 ? -offset : offset));
+				}
+				std::printf(" %016" PRIx64, stack[i]);
+			}
+		}
+		std::printf("\n");
 		std::fflush(stdout);
 	}
 	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
