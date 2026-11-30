@@ -666,9 +666,12 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		    (base & AddressMask & ~uint64_t {3}) + (offset & ~uint64_t {3}), bytes));
 	};
 	const auto normalization_failed = [&](uint64_t offset, uint32_t key, uint64_t step,
-	                                      std::string_view key_kind) {
-		return failed("candidate", fmt::format("candidate_offset={:#x} {}={} stride={} step={}",
-		    offset & ~uint64_t {3}, key_kind, key, indirect.table_stride, step));
+	                                      std::string_view key_kind, const DescriptorValue& candidate) {
+		const std::string reason = g_lab_failure;
+		return failed("candidate", fmt::format("candidate_offset={:#x} {}={} stride={} step={} "
+		    "candidate_words={:08x},{:08x},{:08x},{:08x} candidate_reason=[{}]",
+		    offset & ~uint64_t {3}, key_kind, key, indirect.table_stride, step, candidate.dwords[0],
+		    candidate.dwords[1], candidate.dwords[2], candidate.dwords[3], reason));
 	};
 	if (sources.empty()) {
 		if (selector == nullptr) keys.clear();
@@ -822,9 +825,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 						            std::min<size_t>(read_dwords, heap_words.size() - table_word),
 						            candidate.dwords.begin());
 					}
+					g_lab_failure.clear();
 					if (!normalize(candidate))
 						return normalization_failed(table_offset, word, step,
-						                            indirect.table_maximum ? "key" : "probe");
+						                            indirect.table_maximum ? "key" : "probe", candidate);
 					const auto ordinal = intern_candidate(candidate);
 					if (ordinal == 0u) continue;
 					const auto mapping_word = image_heap ? table_offset / 4u : word * child_count + child;
@@ -913,8 +917,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		} else if (!WalkedDescriptor(program, sources[entry], candidate)) {
 			return LabFail(__LINE__);
 		}
+		g_lab_failure.clear();
 		if (!normalize(candidate))
-			return normalization_failed(table_offset, key, indirect.table_stride, "key");
+			return normalization_failed(table_offset, key, indirect.table_stride, "key", candidate);
 		uint32_t ordinal = 0;
 		if (entry == 0 && !byte_keys) {
 			descriptors[resource_index] = candidate;
