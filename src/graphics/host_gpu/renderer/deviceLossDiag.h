@@ -39,6 +39,9 @@ uint64_t LoopGuardAddress();
 uint32_t Begin(vk::CommandBuffer buffer, Kind kind, uint64_t hash0, uint64_t hash1, uint64_t tick,
                const IndirectArgs& args = {});
 uint32_t BeginInternal(vk::CommandBuffer buffer, const char* site);
+uint32_t BeginInternalRanges(vk::CommandBuffer buffer, const char* site, uint64_t source_offset,
+                             uint64_t source_size, uint64_t target_offset, uint64_t target_size,
+                             bool same_buffer);
 void     End(vk::CommandBuffer buffer, uint32_t id);
 void     Report(const char* where, vk::Result result, uint64_t known_gpu_tick);
 

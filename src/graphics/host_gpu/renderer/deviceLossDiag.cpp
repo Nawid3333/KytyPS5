@@ -124,8 +124,15 @@ std::string Describe(uint32_t id) {
 		return fmt::format("#{} (overwritten)", id);
 	}
 	if (e.kind == Kind::Internal) {
-		return fmt::format("#{} {} site={}", id, KindName(e.kind),
-		                   e.site != nullptr ? e.site : "?");
+		const auto site = e.site != nullptr ? e.site : "?";
+		if (e.hash0 == 0 && e.hash1 == 0 && e.tick == 0) {
+			return fmt::format("#{} {} site={}", id, KindName(e.kind), site);
+		}
+		constexpr uint64_t OffsetMask = (uint64_t {1} << 62u) - 1u;
+		return fmt::format("#{} {} site={} source=0x{:x}+0x{:x} target=0x{:x}+0x{:x} "
+		                   "same_buffer={} overlap={}",
+		                   id, KindName(e.kind), site, e.hash0, e.tick >> 32u, e.hash1 & OffsetMask,
+		                   e.tick & 0xffffffffu, (e.hash1 >> 63u) & 1u, (e.hash1 >> 62u) & 1u);
 	}
 	const char* label = e.kind == Kind::Dispatch || e.kind == Kind::Mesh ? "groups" : "counts";
 	const auto  groups = e.groups[0] == 0 && e.groups[1] == 0
@@ -550,6 +557,17 @@ uint32_t Begin(vk::CommandBuffer buffer, Kind kind, uint64_t hash0, uint64_t has
 
 uint32_t BeginInternal(vk::CommandBuffer buffer, const char* site) {
 	return Record(buffer, Kind::Internal, 0, 0, 0, site, {});
+}
+
+uint32_t BeginInternalRanges(vk::CommandBuffer buffer, const char* site, uint64_t source_offset,
+                             uint64_t source_size, uint64_t target_offset, uint64_t target_size,
+                             bool same_buffer) {
+	const bool overlap = same_buffer && source_offset < target_offset + target_size &&
+	                     target_offset < source_offset + source_size;
+	const uint64_t flags = (uint64_t {same_buffer} << 63u) | (uint64_t {overlap} << 62u);
+	const uint64_t sizes = (std::min<uint64_t>(source_size, UINT32_MAX) << 32u) |
+	                       std::min<uint64_t>(target_size, UINT32_MAX);
+	return Record(buffer, Kind::Internal, source_offset, target_offset | flags, sizes, site, {});
 }
 
 void End(vk::CommandBuffer buffer, uint32_t id) {

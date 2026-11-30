@@ -305,7 +305,7 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	    (groups + limits.maxComputeWorkGroupCount[0] - 1u) / limits.maxComputeWorkGroupCount[0]);
 	const uint32_t groups_x = static_cast<uint32_t>((groups + groups_y - 1u) / groups_y);
 	EXIT_NOT_IMPLEMENTED(groups_y > limits.maxComputeWorkGroupCount[1]);
-	{ const auto diag_id = DeviceLossDiag::BeginInternal(command, "tiler.cpp:307"); command.dispatch(groups_x, groups_y, 1); DeviceLossDiag::End(command, diag_id); }
+	{ const auto diag_id = DeviceLossDiag::BeginInternalRanges(command, "tiler.cpp:307", source_offset, source_capacity, target_offset, target_capacity, source == target); command.dispatch(groups_x, groups_y, 1); DeviceLossDiag::End(command, diag_id); }
 
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead;
