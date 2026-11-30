@@ -1628,9 +1628,12 @@ private:
 		    inst->NumArgs() == 2u && ImmediateU32(inst->Arg(1), immediate) && immediate < 32u) {
 			const uint64_t unit = uint64_t {1} << immediate;
 			AffineOffset   shifted;
+			uint32_t       rows = 0;
 			if (MatchAffineOffset(inst->Arg(0), guard, shifted, depth + 1u, scaled_index) &&
 			    !shifted.index.IsEmpty() && shifted.stride % unit == 0u && shifted.offset < unit &&
-			    shifted.stride >= unit) {
+			    shifted.stride >= unit &&
+			    !(ImmediateU32(UnsignedBound(guard, shifted.index), rows) && rows != 0u &&
+			      shifted.offset + shifted.stride * (rows - 1u) > UINT32_MAX)) {
 				out.index  = shifted.index;
 				out.stride = shifted.stride >> immediate;
 				out.offset = 0u;
