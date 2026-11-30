@@ -750,9 +750,10 @@ namespace Libs::Graphics::Lab {
 
 namespace {
 
-constexpr std::array<uint64_t, 6> GuardedShaders = {0xb37644325c6f10c6ull, 0x0dcde952329c979full,
+constexpr std::array<uint64_t, 7> GuardedShaders = {0xb37644325c6f10c6ull, 0x0dcde952329c979full,
                                                     0xcb0022ea5c2fc0cdull, 0x3e0139723a1fb10full,
-                                                    0xc932a6d991d896a3ull, 0x3c3f6c433c676d9eull};
+                                                    0xc932a6d991d896a3ull, 0x3c3f6c433c676d9eull,
+                                                    0x9774fa157393a694ull};
 
 } // namespace
 
