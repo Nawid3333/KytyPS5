@@ -3510,7 +3510,7 @@ void TestUniformizedMaterialImageKeys() {
 void TestIndexedMaterialImageKeys() {
   namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
   const auto make_program = [](ShaderType stage = ShaderType::Compute, bool shared = false,
-                               bool storage = false) {
+                               bool storage = false, bool split = false) {
     Fixture f(stage);
     auto *entry = f.block, *body = f.AddBlock();
     auto *later = shared ? f.AddBlock() : nullptr;
@@ -3543,8 +3543,17 @@ void TestIndexedMaterialImageKeys() {
         memory.kind = ResourceKind::Buffer;
         memory.idxen = true;
         memory.offset = field;
+        Value record = lane, voffset = Value(0u);
+        if (split && index == 1u) {
+          memory.offen = true;
+          memory.offset = 64u;
+          const auto scaled = f.Emit(ValueOpcode::ShiftLeftLogical32, {lane, Value(4u)}, 0, entry);
+          const auto byte = f.Emit(ValueOpcode::IAdd32, {scaled, Value(4u)}, 0, entry);
+          voffset = f.Emit(ValueOpcode::BitwiseAnd32, {Value(15u), byte}, 0, entry);
+          record = f.Emit(ValueOpcode::ShiftRightLogical32, {byte, Value(4u)}, 0, entry);
+        }
         const auto loaded = f.Emit(ValueOpcode::LoadBufferU32,
-            {material, lane, Value(0u), Value(0u), active}, f.AddMemory(memory, field), entry);
+            {material, record, voffset, Value(0u), active}, f.AddMemory(memory, field), entry);
         const auto selected = f.Emit(ValueOpcode::SelectU32, {active, loaded, Value(0xdeadbeefu)}, 0, entry);
         key = shared && index == 0u
             ? f.Emit(ValueOpcode::ReadLane, {selected, Value(0u)}, 0, entry)
@@ -3616,6 +3625,20 @@ void TestIndexedMaterialImageKeys() {
     Check(source.table_scalar && source.selector && source.selector->stride == 0u &&
               source.key_count.IsEmpty() && source.selector_first.IsEmpty(),
           "indexed material field fell back to an unconditional heap scan");
+  }
+  {
+    auto split_program = make_program(ShaderType::Compute, false, false, true);
+    const auto split_plan = ExtractResourcePlan(split_program);
+    bool same = split_plan.info.images.size() == plan.info.images.size() &&
+                split_plan.selector_keys.size() == plan.selector_keys.size();
+    for (size_t i = 0; same && i < plan.info.images.size(); ++i) {
+      const auto &plain = plan.descriptor_sources[plan.info.images[i].source].indirect_descriptor;
+      const auto &split = split_plan.descriptor_sources[split_plan.info.images[i].source].indirect_descriptor;
+      same = plain && split && plain->selector && split->selector &&
+             plain->selector->offset == split->selector->offset &&
+             plain->selector->stride == split->selector->stride;
+    }
+    Check(same, "a material key split into record index and in-record offset did not read the same field");
   }
   constexpr uint32_t base = 0x1000u, heap = 0x2000u, records = 14517u;
   struct Memory {
