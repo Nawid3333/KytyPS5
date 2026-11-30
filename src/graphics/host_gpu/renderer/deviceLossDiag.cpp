@@ -354,6 +354,9 @@ void ReportBinds(uint32_t focus) {
 	const uint32_t from = focus > BindWindow ? focus - BindWindow : 1;
 	Write(fmt::format("[DEVLOST] storage buffers bound before commands #{}..#{} (newest first):\n",
 	                  from, focus));
+	constexpr uint64_t    FullDumpBytes    = 0x2000;
+	constexpr size_t      WordsPerDumpLine = 16;
+	std::vector<uint64_t> dumped;
 	const uint64_t last  = g_next_bind.load(std::memory_order_acquire);
 	const uint64_t first = last > BindRingSize ? last - BindRingSize : 0;
 	uint32_t       shown = 0;
@@ -374,6 +377,22 @@ void ReportBinds(uint32_t focus) {
 		                                     words[2], words[3])
 		                       : std::string {"-"}));
 		shown++;
+		if (!b.written && b.vaddr != 0 && b.size >= sizeof(uint32_t) && b.size <= FullDumpBytes &&
+		    std::find(dumped.begin(), dumped.end(), b.vaddr) == dumped.end()) {
+			dumped.push_back(b.vaddr);
+			std::vector<uint32_t> all(b.size / sizeof(uint32_t));
+			if (LibKernel::Memory::CopySparseMemory(b.vaddr, all.data(), all.size() * sizeof(uint32_t))) {
+				for (size_t i = 0; i < all.size(); i += WordsPerDumpLine) {
+					std::string line = fmt::format("[DEVLOST]     words 0x{:016x}:", b.vaddr + i * sizeof(uint32_t));
+					for (size_t j = i; j < std::min(all.size(), i + WordsPerDumpLine); j++) {
+						line += fmt::format(" {:08x}", all[j]);
+					}
+					Write(line + "\n");
+				}
+			} else {
+				Write("[DEVLOST]     words: not readable\n");
+			}
+		}
 		if (b.vaddr != 0) {
 			ReportRangeWriters(b.vaddr, b.vaddr + b.size, WritersPerBind);
 		}
