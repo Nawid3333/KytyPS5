@@ -1624,6 +1624,19 @@ private:
 				return out.stride <= UINT32_MAX && out.offset <= UINT32_MAX;
 			}
 		}
+		if (scaled_index && inst->GetOpcode() == ValueOpcode::ShiftRightLogical32 &&
+		    inst->NumArgs() == 2u && ImmediateU32(inst->Arg(1), immediate) && immediate < 32u) {
+			const uint64_t unit = uint64_t {1} << immediate;
+			AffineOffset   shifted;
+			if (MatchAffineOffset(inst->Arg(0), guard, shifted, depth + 1u, scaled_index) &&
+			    !shifted.index.IsEmpty() && shifted.stride % unit == 0u && shifted.offset < unit &&
+			    shifted.stride >= unit) {
+				out.index  = shifted.index;
+				out.stride = shifted.stride >> immediate;
+				out.offset = 0u;
+				return true;
+			}
+		}
 		out.index = value;
 		out.stride = 1u;
 		return value.GetType() == Type::U32;
@@ -1852,6 +1865,28 @@ private:
 		return read;
 	}
 
+	bool SplitRecordOffset(Value index, Value voffset, Value active, uint32_t& offset) const {
+		const auto* low   = voffset.Resolve().TryInstruction();
+		const auto* shift = index.Resolve().TryInstruction();
+		uint32_t    mask = 0, bits = 0;
+		if (low == nullptr || shift == nullptr || low->GetOpcode() != ValueOpcode::BitwiseAnd32 ||
+		    shift->GetOpcode() != ValueOpcode::ShiftRightLogical32 || shift->NumArgs() != 2u ||
+		    !ImmediateU32(shift->Arg(1), bits) || bits == 0u || bits >= 32u)
+			return false;
+		Value address;
+		if (ImmediateU32(low->Arg(0), mask)) address = low->Arg(1);
+		else if (ImmediateU32(low->Arg(1), mask)) address = low->Arg(0);
+		else return false;
+		const uint64_t unit = uint64_t {1} << bits;
+		AffineOffset   split;
+		if (mask != unit - 1u || !EquivalentValue(m_program, address, shift->Arg(0)) ||
+		    !MatchAffineOffset(address, active, split) || split.index.IsEmpty() ||
+		    split.stride % unit != 0u || split.offset >= unit)
+			return false;
+		offset = static_cast<uint32_t>(split.offset);
+		return true;
+	}
+
 	const Inst* IndexedMaterialRead(const Inst* read, Value active,
 	                                DescriptorSource::IndirectDescriptor::SelectorRead& selector,
 	                                Value use_guard = {}) const {
@@ -1873,13 +1908,17 @@ private:
 			return nullptr;
 		}
 		const auto& memory = m_program.memory_info[read->Flags<MemoryFlags>().index];
+		uint32_t    record_offset = 0;
+		const bool  split =
+		    memory.offen && SplitRecordOffset(read->Arg(1), read->Arg(2), active, record_offset);
 		if (memory.kind != ResourceKind::Buffer || memory.typed || memory.formatted ||
-		    !memory.idxen || memory.offen || memory.offset > UINT32_MAX - lane * 4u ||
-		    read->Arg(2).Resolve() != Value(0u) || read->Arg(3).Resolve() != Value(0u) ||
+		    !memory.idxen || (memory.offen && !split) ||
+		    memory.offset > UINT32_MAX - lane * 4u - record_offset ||
+		    (!split && read->Arg(2).Resolve() != Value(0u)) || read->Arg(3).Resolve() != Value(0u) ||
 		    (!Implies(active, read->Arg(4)) &&
 		     (use_guard.IsEmpty() || !Implies(use_guard, read->Arg(4)))))
 			return nullptr;
-		selector.offset = memory.offset + lane * 4u;
+		selector.offset = memory.offset + record_offset + lane * 4u;
 		return read;
 	}
 
