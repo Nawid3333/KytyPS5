@@ -593,9 +593,12 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 			if (base_level >= physical_levels ||
 			    resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
 				EXIT("unsupported texture mip view changes physical layout: base=%u last=%u "
-				     "max=%u extent=%ux%ux%u tile=%u\n",
+				     "max=%u extent=%ux%ux%u tile=%u address=0x%llx words=%08x,%08x,%08x,%08x,"
+				     "%08x,%08x,%08x,%08x\n",
 				     base_level, last_level, max_mip, width, height, depth,
-				     static_cast<uint32_t>(tile));
+				     static_cast<uint32_t>(tile), static_cast<unsigned long long>(address),
+				     value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3],
+				     value.dwords[4], value.dwords[5], value.dwords[6], value.dwords[7]);
 			}
 			view_levels                = physical_levels - base_level;
 			desc.info.resources.levels = physical_levels;
