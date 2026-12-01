@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/deviceLossDiag.h"
+#include "graphics/host_gpu/renderer/labLoopGuard.h"
 
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -80,8 +81,9 @@ vk::Buffer                  g_guard_buffer  = nullptr;
 vk::DeviceMemory            g_guard_memory  = nullptr;
 volatile uint32_t*          g_guard         = nullptr;
 uint64_t                    g_guard_address = 0;
-std::atomic<uint32_t>       g_guard_mask_seen {0};
-std::atomic<uint32_t>       g_guard_hits_logged {0};
+constexpr size_t            GuardSlots = LoopGuardBytes / Lab::LoopGuardSlotBytes - 1u;
+std::array<std::atomic<uint32_t>, GuardSlots> g_guard_mask_seen {};
+std::array<std::atomic<uint32_t>, GuardSlots> g_guard_hits_logged {};
 
 constexpr vk::DeviceSize StartedOffset  = 0;
 constexpr vk::DeviceSize FinishedOffset = 4;
@@ -486,14 +488,18 @@ static void PollLoopGuard() {
 	if (g_guard == nullptr) {
 		return;
 	}
-	const uint32_t mask = g_guard[0];
-	const uint32_t hits = g_guard[1];
-	const bool     new_mask = mask != 0 && g_guard_mask_seen.exchange(mask) != mask;
-	uint32_t       logged   = g_guard_hits_logged.load(std::memory_order_relaxed);
-	const bool     doubled  = hits != 0 && hits >= 2u * logged &&
-	                     g_guard_hits_logged.compare_exchange_strong(logged, hits);
-	if (new_mask || doubled) {
-		Write(fmt::format("[lab-guard] loop guard hit: mask=0x{:08x} hits={}\n", mask, hits));
+	const auto shaders = Lab::GuardedShaderList();
+	for (size_t slot = 0; slot < shaders.size() && slot < GuardSlots; ++slot) {
+		const uint32_t mask     = g_guard[2u * (slot + 1u)];
+		const uint32_t hits     = g_guard[2u * (slot + 1u) + 1u];
+		const bool     new_mask = mask != 0 && g_guard_mask_seen[slot].exchange(mask) != mask;
+		uint32_t       logged   = g_guard_hits_logged[slot].load(std::memory_order_relaxed);
+		const bool     doubled  = hits != 0 && hits >= 2u * logged &&
+		                     g_guard_hits_logged[slot].compare_exchange_strong(logged, hits);
+		if (new_mask || doubled) {
+			Write(fmt::format("[lab-guard] loop guard hit: shader=0x{:016x} mask=0x{:08x} hits={}\n",
+			                  shaders[slot], mask, hits));
+		}
 	}
 }
 
@@ -637,7 +643,11 @@ void Report(const char* where, vk::Result result, uint64_t known_gpu_tick) {
 	ReportWriters(focus);
 	ReportBinds(focus);
 	if (g_guard != nullptr) {
-		Write(fmt::format("[DEVLOST] loop guard: mask=0x{:08x} hits={}\n", g_guard[0], g_guard[1]));
+		const auto shaders = Lab::GuardedShaderList();
+		for (size_t slot = 0; slot < shaders.size() && slot < GuardSlots; ++slot) {
+			Write(fmt::format("[DEVLOST] loop guard: shader=0x{:016x} mask=0x{:08x} hits={}\n", shaders[slot],
+			                  g_guard[2u * (slot + 1u)], g_guard[2u * (slot + 1u) + 1u]));
+		}
 	}
 	Write("[DEVLOST] ===== end =====\n");
 }

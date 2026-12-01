@@ -10,9 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -750,25 +752,53 @@ namespace Libs::Graphics::Lab {
 
 namespace {
 
-constexpr std::array<uint64_t, 7> GuardedShaders = {0xb37644325c6f10c6ull, 0x0dcde952329c979full,
+constexpr std::array<uint64_t, 8> GuardedShaders = {0xb37644325c6f10c6ull, 0x0dcde952329c979full,
                                                     0xcb0022ea5c2fc0cdull, 0x3e0139723a1fb10full,
                                                     0xc932a6d991d896a3ull, 0x3c3f6c433c676d9eull,
-                                                    0x9774fa157393a694ull};
+                                                    0x9774fa157393a694ull, 0x8c9ee79c4e9a9afaull};
+
+std::mutex                     g_bind_logged_mutex;
+std::unordered_set<VkShaderModule> g_bind_logged;
+
+vk::ShaderModule CompileGuardedModule(std::span<const uint32_t> spirv, vk::Device device, uint64_t hash);
 
 } // namespace
+
+std::span<const uint64_t> GuardedShaderList() {
+	return GuardedShaders;
+}
 
 bool IsGuardedShader(uint64_t hash) {
 	return std::find(GuardedShaders.begin(), GuardedShaders.end(), hash) != GuardedShaders.end();
 }
 
+bool IsBindLoggedModule(vk::ShaderModule module) {
+	std::lock_guard lock(g_bind_logged_mutex);
+	return g_bind_logged.contains(static_cast<VkShaderModule>(module));
+}
+
 vk::ShaderModule CompileGuardedSPV(std::span<const uint32_t> spirv, vk::Device device, uint64_t hash) {
+	const auto module = CompileGuardedModule(spirv, device, hash);
+	if (IsGuardedShader(hash) && module) {
+		std::lock_guard lock(g_bind_logged_mutex);
+		g_bind_logged.insert(static_cast<VkShaderModule>(module));
+	}
+	return module;
+}
+
+namespace {
+
+vk::ShaderModule CompileGuardedModule(std::span<const uint32_t> spirv, vk::Device device, uint64_t hash) {
 	const uint64_t address = DeviceLossDiag::LoopGuardAddress();
 	if (address == 0 || !IsGuardedShader(hash)) {
 		return CompileSPV(spirv, device);
 	}
+	const auto slot = static_cast<uint64_t>(
+	    std::find(GuardedShaders.begin(), GuardedShaders.end(), hash) - GuardedShaders.begin());
 	std::vector<std::string> report;
 	std::string              error;
-	const auto               guarded = GuardLoops(spirv, LoopGuardCap, address, &report, &error);
+	const auto               guarded =
+	    GuardLoops(spirv, LoopGuardCap, address + LoopGuardSlotBytes * (slot + 1u), &report, &error);
 	if (guarded.empty()) {
 		Log::WriteToConsoleAndLog(
 		    fmt::format("[lab-guard] loop guard not applied to 0x{:016x}: {}\n", hash, error));
@@ -791,5 +821,7 @@ vk::ShaderModule CompileGuardedSPV(std::span<const uint32_t> spirv, vk::Device d
 	                                      hash, LoopGuardCap, spirv.size(), guarded.size(), lines));
 	return CompileSPV(guarded, device);
 }
+
+} // namespace
 
 } // namespace Libs::Graphics::Lab

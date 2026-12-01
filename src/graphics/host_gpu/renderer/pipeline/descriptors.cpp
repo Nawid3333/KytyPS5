@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
+#include "graphics/host_gpu/renderer/labLoopGuard.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -35,7 +36,10 @@
 #include <bit>
 #include <fmt/format.h>
 #include <limits>
+#include <mutex>
+#include <set>
 #include <span>
+#include <tuple>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -105,6 +109,20 @@ static Prospero::ImageType TextureBaseType(Prospero::ImageType type) {
 static bool IsMultisampledTexture(Prospero::ImageType type) {
 	return type == Prospero::ImageType::kColor2DMsaa ||
 	       type == Prospero::ImageType::kColor2DMsaaArray;
+}
+
+static void LabLogBind(uint64_t module, uint32_t index, const PreparedBindings::BufferSource& source,
+                       const ShaderRecompiler::IR::BufferResource& resource) {
+	static std::mutex                                                        mutex;
+	static std::set<std::tuple<uint64_t, uint32_t, uint64_t, uint64_t>> seen;
+	constexpr size_t                                                         MaxLogged = 4096;
+	std::lock_guard lock(mutex);
+	if (seen.size() >= MaxLogged || !seen.emplace(module, index, source.address, source.size).second) {
+		return;
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[lab-2349] module {:016x} buffer {} first_use_pc 0x{:x} address 0x{:x}+0x{:x} read={} written={}\n",
+	    module, index, resource.first_use_pc, source.address, source.size, resource.read, resource.written));
 }
 
 static vk::DescriptorBufferInfo
@@ -836,6 +854,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto index = resource.descriptor_index;
 		if (index == UINT32_MAX) continue;
 		uint32_t buffer_offset = 0;
+		if (Lab::IsBindLoggedModule(prepared.runtime->module->module)) {
+			LabLogBind(prepared.runtime->module->id, index, prepared.buffer_sources[index], resource);
+		}
 		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
 		                                              resource, buffer_offset);
 		pack_memory_offset(index, buffer_offset);
