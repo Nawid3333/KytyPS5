@@ -2,9 +2,11 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_OCCLUSIONQUERIES_H_
 
 #include "common/common.h"
+#include "common/labWaitSites.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstdint>
+#include <source_location>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -50,8 +52,9 @@ public:
 	// A PIXEL_PIPE_STAT_DUMP to address, after the draws recorded so far.
 	void Dump(uint64_t address);
 	// Waits for the GPU to run the dumps and writes their counters.
-	void Publish() {
+	void Publish(std::source_location loc = std::source_location::current()) {
 		if (!m_dumps.empty()) {
+			Lab::WaitSites::Scope lab_scope(loc);
 			PublishDumps();
 		}
 	}

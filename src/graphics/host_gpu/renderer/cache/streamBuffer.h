@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <source_location>
 #include <span>
 #include <utility>
 #include <vector>
@@ -109,11 +110,13 @@ public:
 	StreamBuffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	             uint64_t size);
 
-	[[nodiscard]] std::pair<uint8_t*, uint64_t> Map(uint64_t size, uint64_t alignment = 0,
-	                                                bool allow_wait = true);
+	[[nodiscard]] std::pair<uint8_t*, uint64_t>
+	Map(uint64_t size, uint64_t alignment = 0, bool allow_wait = true,
+	    std::source_location loc = std::source_location::current());
 	void                                        Commit();
 	[[nodiscard]] Download                      MapDownload(uint64_t size, uint64_t alignment);
-	[[nodiscard]] uint64_t Copy(const void* source, uint64_t size, uint64_t alignment = 0);
+	[[nodiscard]] uint64_t Copy(const void* source, uint64_t size, uint64_t alignment = 0,
+	                            std::source_location loc = std::source_location::current());
 	// Bytes the ring has moved past; a wrap skips the rest of the lap.
 	[[nodiscard]] uint64_t Position() const noexcept { return m_lap_start + m_offset; }
 

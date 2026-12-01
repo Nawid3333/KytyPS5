@@ -21,18 +21,76 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cinttypes>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <span>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Libs::Graphics {
 
 namespace {
+
+void LabNoteUpload(const ImageInfo& info, bool cpu_dirty, bool buffer_modified, bool target) {
+	struct Tally {
+		uint64_t count = 0, bytes = 0, cpu_dirty = 0, buffer_modified = 0, target = 0;
+		uint32_t width = 0, height = 0, layers = 0, levels = 0, guest_format = 0, tiled = 0;
+	};
+	static std::mutex                          lab_mutex;
+	static std::unordered_map<uint64_t, Tally> lab_tallies;
+	static auto                                lab_since = std::chrono::steady_clock::now();
+	std::string                                text;
+	{
+		std::scoped_lock lock(lab_mutex);
+		auto&            tally = lab_tallies[info.data.address];
+		tally.count++;
+		tally.bytes += info.data.size;
+		tally.cpu_dirty += cpu_dirty ? 1 : 0;
+		tally.buffer_modified += buffer_modified ? 1 : 0;
+		tally.target += target ? 1 : 0;
+		tally.width        = info.extent.width;
+		tally.height       = info.extent.height;
+		tally.layers       = info.resources.layers;
+		tally.levels       = info.resources.levels;
+		tally.guest_format = static_cast<uint32_t>(info.guest_format);
+		tally.tiled        = info.IsTiled() ? 1 : 0;
+		const auto now     = std::chrono::steady_clock::now();
+		if (now - lab_since < std::chrono::seconds(10)) {
+			return;
+		}
+		std::vector<std::pair<uint64_t, Tally>> sorted(lab_tallies.begin(), lab_tallies.end());
+		std::sort(sorted.begin(), sorted.end(),
+		          [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+		uint64_t total_bytes = 0;
+		uint64_t total_count = 0;
+		for (const auto& [address, entry]: sorted) {
+			total_bytes += entry.bytes;
+			total_count += entry.count;
+		}
+		const auto ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(now - lab_since).count();
+		text = fmt::format("[lab-2603-upload] {} image uploads, {} MiB in {} ms, {} images\n",
+		                   total_count, total_bytes >> 20u, ms, sorted.size());
+		for (size_t i = 0; i < sorted.size() && i < 12; i++) {
+			const auto& [address, entry] = sorted[i];
+			text += fmt::format("[lab-2603-upload]   0x{:016x} {}x{} l{} m{} fmt{} tiled{}: {} x "
+			                    "{} KiB (cpu_dirty {}, "
+			                    "buffer_modified {}, target {})\n",
+			                    address, entry.width, entry.height, entry.layers, entry.levels,
+			                    entry.guest_format, entry.tiled, entry.count,
+			                    entry.count != 0 ? (entry.bytes / entry.count) >> 10u : 0,
+			                    entry.cpu_dirty, entry.buffer_modified, entry.target);
+		}
+		lab_tallies.clear();
+		lab_since = now;
+	}
+	Log::WriteToConsoleAndLog(text);
+}
 
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
@@ -1019,6 +1077,8 @@ void TextureCache::InitializeImage(ImageId id) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
+		LabNoteUpload(image.info, image.IsCpuDirty(), image.IsBufferModified(),
+		              image.binding.is_target);
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {

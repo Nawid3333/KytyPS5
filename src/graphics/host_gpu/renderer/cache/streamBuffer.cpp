@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/labWaitSites.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -218,8 +219,9 @@ bool StreamBuffer::NormalizeReservation(bool coherent, uint64_t atom, uint64_t& 
 	return true;
 }
 
-std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignment,
-                                                bool allow_wait) {
+std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignment, bool allow_wait,
+                                                std::source_location loc) {
+	Lab::WaitSites::Scope lab_scope(loc);
 	if (Mapped().empty()) {
 		return {nullptr, 0};
 	}
@@ -293,9 +295,10 @@ StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignme
 	return {owner.get(), owner->Mapped().data(), 0, std::move(owner)};
 }
 
-uint64_t StreamBuffer::Copy(const void* source, uint64_t size, uint64_t alignment) {
+uint64_t StreamBuffer::Copy(const void* source, uint64_t size, uint64_t alignment,
+                            std::source_location loc) {
 	EXIT_IF(source == nullptr);
-	const auto [data, offset] = Map(size, alignment);
+	const auto [data, offset] = Map(size, alignment, true, loc);
 	EXIT_IF(data == nullptr);
 	std::memcpy(data, source, static_cast<size_t>(size));
 	Commit();
