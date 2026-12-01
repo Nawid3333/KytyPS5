@@ -1630,13 +1630,12 @@ private:
 			AffineOffset   shifted;
 			uint32_t       rows = 0;
 			if (MatchAffineOffset(inst->Arg(0), guard, shifted, depth + 1u, scaled_index) &&
-			    !shifted.index.IsEmpty() && shifted.stride % unit == 0u && shifted.offset < unit &&
-			    shifted.stride >= unit &&
+			    !shifted.index.IsEmpty() && shifted.stride % unit == 0u && shifted.stride >= unit &&
 			    !(ImmediateU32(UnsignedBound(guard, shifted.index), rows) && rows != 0u &&
 			      shifted.offset + shifted.stride * (rows - 1u) > UINT32_MAX)) {
 				out.index  = shifted.index;
 				out.stride = shifted.stride >> immediate;
-				out.offset = 0u;
+				out.offset = shifted.offset >> immediate;
 				return true;
 			}
 		}
@@ -1884,9 +1883,9 @@ private:
 		AffineOffset   split;
 		if (mask != unit - 1u || !EquivalentValue(m_program, address, shift->Arg(0)) ||
 		    !MatchAffineOffset(address, active, split) || split.index.IsEmpty() ||
-		    split.stride % unit != 0u || split.offset >= unit)
+		    split.stride % unit != 0u)
 			return false;
-		offset = static_cast<uint32_t>(split.offset);
+		offset = static_cast<uint32_t>(split.offset & (unit - 1u));
 		return true;
 	}
 
