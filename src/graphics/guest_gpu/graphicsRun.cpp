@@ -576,6 +576,43 @@ void CommandProcessor::SuspendPm4() {
 
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	const bool debug_dump = graphics_debug_dump_enabled();
+	struct LabPacket {
+		size_t   depth;
+		uint64_t buffer;
+		uint32_t offset;
+		uint32_t header;
+		uint32_t dw;
+	};
+	constexpr uint32_t              LAB_RING = 12;
+	std::array<LabPacket, LAB_RING> lab_ring {};
+	uint32_t                        lab_next = 0;
+	const auto                      lab_note = [&](const auto& at, uint32_t header, uint32_t dw) {
+		lab_ring[lab_next++ % LAB_RING] = {execution.m_buffer_stack.size(),
+		                                   reinterpret_cast<uint64_t>(at.commands.data()),
+		                                   at.offset_dw, header, dw};
+	};
+	const auto lab_report = [&](const char* why, const uint32_t* base, uint32_t offset,
+	                            uint32_t header, uint32_t total_dw) {
+		auto text = fmt::format(
+		    "[lab-2244] {} at 0x{:05x} cmd_id 0x{:08x}: buffer 0x{:016x} num_dw {} depth {}, "
+		    "last {} packets:\n",
+		    why, offset, header, reinterpret_cast<uint64_t>(base), total_dw,
+		    execution.m_buffer_stack.size(), std::min(lab_next, LAB_RING));
+		for (uint32_t i = std::min(lab_next, LAB_RING); i > 0; i--) {
+			const auto& entry = lab_ring[(lab_next - i) % LAB_RING];
+			const auto  now   = reinterpret_cast<const uint32_t*>(entry.buffer)[entry.offset];
+			text += fmt::format("[lab-2244]   depth {} buffer 0x{:016x} offset 0x{:05x} "
+			                    "cmd_id 0x{:08x} len {} now 0x{:08x}{}\n",
+			                    entry.depth, entry.buffer, entry.offset, entry.header, entry.dw,
+			                    now, now == entry.header ? "" : " CHANGED");
+		}
+		const auto end = std::min<uint32_t>(total_dw, offset + 16);
+		for (uint32_t i = (offset > 40 ? offset - 40 : 0); i < end; i++) {
+			text +=
+			    fmt::format("[lab-2244]   {:05x}{} {:08x}\n", i, i == offset ? ":" : " ", base[i]);
+		}
+		Log::WriteToConsoleAndLog(text);
+	};
 	while (!execution.m_buffer_stack.empty()) {
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->ProcessCommands();
@@ -593,6 +630,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto        opcode        = (packet_header >> 8u) & 0xffu;
 
 		if (packet_header == 0x80000000u || Pm4::PacketSizeDw(packet_header) == 1u) {
+			lab_note(cursor, packet_header, 1u);
 			cursor.offset_dw++;
 			execution.m_made_progress = true;
 			continue;
@@ -609,6 +647,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if ((packet_header & 1u) != 0 && ShouldSkipPredicatedPackets()) {
 			auto packet_dw = KYTY_PM4_LEN(packet_header);
 			EXIT_NOT_IMPLEMENTED(packet_dw > remaining_dw);
+			lab_note(cursor, packet_header, packet_dw);
 			cursor.offset_dw += packet_dw;
 			execution.m_made_progress = true;
 			continue;
@@ -628,6 +667,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			for (uint32_t i = dump_begin; i < dump_end; i++) {
 				LOGF("\t%05" PRIx32 "%s %08" PRIx32 "\n", i, (i == offset ? ":" : " "), base[i]);
 			}
+			lab_report("unknown PM4 op", base, offset, packet_header, total_dw);
 			EXIT("unknown op\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32 "\n", offset, packet_header);
 		}
 
@@ -636,10 +676,15 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+		if (packet_dw > remaining_dw) {
+			lab_report("packet longer than its buffer", packet - cursor.offset_dw, cursor.offset_dw,
+			           packet_header, total_dw);
+		}
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
 			return;
 		}
+		lab_note(cursor, packet_header, packet_dw);
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
 		if (!execution.m_next_buffer.empty()) {
