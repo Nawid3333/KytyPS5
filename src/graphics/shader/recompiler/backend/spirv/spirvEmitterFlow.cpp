@@ -952,11 +952,15 @@ uint32_t EmitGetShaderBase(ValueEmitContext& ctx) {
 uint32_t EmitReadRealtimeClock(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state  = ctx.state;
 	const auto period = state.profile.device_clock_period_ps;
-	if (period == 0u) {
+	if (period == 0u && !state.profile.subgroup_clock) {
 		ctx.Fail(inst, "requires shaderDeviceClock");
 	}
 	state.builder.RequireExtension("SPV_KHR_shader_clock");
 	state.builder.RequireCapability(spv::CapabilityShaderClockKHR);
+	if (period == 0u) {
+		return Unary(state, spv::OpReadClockKHR, TypeU64(state),
+		             ConstantU32(state, spv::ScopeSubgroup));
+	}
 	const auto clock =
 	    Unary(state, spv::OpReadClockKHR, TypeU64(state), ConstantU32(state, spv::ScopeDevice));
 	// S_MEMREALTIME counts at 100 MHz. Divide the host clock by its rate over 100 MHz, rounded:

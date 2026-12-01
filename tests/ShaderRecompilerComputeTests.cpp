@@ -25012,6 +25012,7 @@ private:
     maintenance8.maintenance8 = true;
     vk::PhysicalDeviceShaderClockFeaturesKHR shader_clock{};
     shader_clock.shaderDeviceClock = true;
+    shader_clock.shaderSubgroupClock = available_clock.shaderSubgroupClock;
     shader_clock.pNext = &min_lod;
     maintenance8.pNext = &shader_clock;
     vk::PhysicalDevicePipelineRobustnessFeaturesEXT pipeline_robustness{};
@@ -36687,7 +36688,11 @@ std::vector<TestCase> ScalarMemRealtimeCases() {
       {"ScalarMemRealtimeKeeps19MHzClock",
        {.maintenance8 = true, .device_clock_period_ps = 52083},
        {"OpReadClockKHR %ulong %uint_1"},
-       {"OpUMulExtended"}}};
+       {"OpUMulExtended"}},
+      {"ScalarMemRealtimeReadsSubgroupClockWithoutDeviceClock",
+       {.maintenance8 = true, .subgroup_clock = true},
+       {"OpReadClockKHR %ulong %uint_3"},
+       {"OpUMulExtended", "OpReadClockKHR %ulong %uint_1"}}};
   std::vector<TestCase> tests;
   for (const auto &variant : variants) {
     TestCase test{variant.name, code, {}, {64},
@@ -57170,6 +57175,8 @@ void CheckDeviceCreation() {
                           .shaderImageInt64Atomics) &&
               matches(graphics.device_clock_period_ps != 0u, VK_KHR_SHADER_CLOCK_EXTENSION_NAME,
                       features.get<vk::PhysicalDeviceShaderClockFeaturesKHR>().shaderDeviceClock) &&
+              matches(graphics.subgroup_clock_enabled, VK_KHR_SHADER_CLOCK_EXTENSION_NAME,
+                      features.get<vk::PhysicalDeviceShaderClockFeaturesKHR>().shaderSubgroupClock) &&
               matches(graphics.mesh_shader_enabled, VK_EXT_MESH_SHADER_EXTENSION_NAME,
                       mesh.meshShader && mesh.taskShader) &&
               graphics.attachment_feedback_loop_enabled ==
