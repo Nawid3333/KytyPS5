@@ -375,6 +375,13 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
 	const auto last_record = Binary(state, spv::OpUDiv, TypeU32(state),
 	    Binary(state, spv::OpISub, TypeU32(state), available, ConstantU32(state, 1u)),
 	    ConstantU32(state, buffer.packed_stride & 0x3fffu));
+	if ((buffer.packed_stride & IR::PackedStrideRecordBound) != 0u) {
+		const auto record_offset = mem.offset == 0u ? ctx.Arg(inst, 2)
+		    : EmitAddU32(state, ctx.Arg(inst, 2), ConstantU32(state, mem.offset));
+		payload_in_bounds = AndCondition(state, payload_in_bounds,
+		    Binary(state, spv::OpULessThan, TypeBool(state), record_offset,
+		           ConstantU32(state, buffer.packed_stride & 0x3fffu)));
+	}
 	return AndCondition(state, payload_in_bounds,
 	    AndCondition(state,
 	        Binary(state, spv::OpUGreaterThan, TypeBool(state), bytes, first_byte),

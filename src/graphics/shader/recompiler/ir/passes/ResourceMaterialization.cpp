@@ -314,9 +314,8 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 		value.dwords[2] = static_cast<uint32_t>((raw_indexed_end + descriptor.Stride() - 1u) /
 		                                        descriptor.Stride());
 	} else if ((!indexed && descriptor.Stride() != 1u) ||
-	           (indexed && resource.max_byte_extent != 1u &&
-	            (descriptor.Stride() < resource.max_byte_extent || (descriptor.Stride() & 3u) != 0u))) {
-		return SpecializationFail("indirect buffer stores require byte addressing or aligned records covering the write");
+	           (indexed && resource.max_byte_extent != 1u && (descriptor.Stride() & 3u) != 0u)) {
+		return SpecializationFail("indirect buffer stores require byte addressing or dword-aligned records");
 	}
 	return true;
 }
@@ -1833,6 +1832,12 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			packed_stride &= ~((1u << 14u) | (3u << 16u));
 		} else if (!swizzle) {
 			packed_stride &= ~(3u << 16u);
+		}
+		const auto* base_source = Source(program, base.source);
+		if (stride != 0u && !swizzle && descriptor.OutOfBounds() == 0u && !base.formatted &&
+		    stride < base.max_byte_extent && base_source != nullptr &&
+		    base_source->indirect_descriptor.has_value() && base_source->indirect_descriptor->indexed) {
+			packed_stride |= PackedStrideRecordBound;
 		}
 		auto& buffer         = specialization.buffers[i];
 		buffer.packed_stride = packed_stride;

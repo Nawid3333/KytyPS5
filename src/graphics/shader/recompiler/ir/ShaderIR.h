@@ -107,6 +107,8 @@ struct ExportInfo {
 	bool operator==(const ExportInfo& other) const = default;
 };
 
+constexpr uint32_t PackedStrideRecordBound = 1u << 21u;
+
 struct BufferResource {
 	static constexpr uint32_t NoIndirectBuffer = UINT32_MAX;
 

@@ -13,6 +13,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -7222,6 +7223,69 @@ void TestPackedMaterialBufferStore() {
   Check(materialize(), "a zero-stride store ending before the key was considered overlapping");
 }
 
+void TestIndexedStoreRecordBound() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  Fixture f;
+  const auto material = f.Buffer({f.UserData(0), f.UserData(1), f.UserData(2), f.UserData(3)});
+  const auto heap = f.Buffer({f.UserData(4), f.UserData(5), f.UserData(6), f.UserData(7)});
+  const auto lane = f.Emit(ValueOpcode::LaneId);
+  const auto active = f.Emit(ValueOpcode::ULessThan32, {lane, Value(16u)});
+  const auto loaded = f.Emit(ValueOpcode::LoadBufferU32x2,
+      {material, lane, Value(0u), Value(0u), active},
+      f.AddMemory({.kind = ResourceKind::Buffer, .offset = 56u, .data_dwords = 2u, .idxen = true}, 0x260u));
+  const auto word = f.Emit(ValueOpcode::CompositeExtractU32x2, {loaded, Value(1u)});
+  const auto field = f.Emit(ValueOpcode::BitwiseAnd32, {Value(0xffffffu), word});
+  const auto selected = f.Emit(ValueOpcode::SelectU32, {active, field, word});
+  auto* body = f.AddBlock();
+  auto* exit = f.AddBlock();
+  f.block->AddBranch(body);
+  f.block->AddBranch(exit);
+  f.block->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch, .true_block = body, .false_block = exit};
+  f.block->condition = f.Emit(ValueOpcode::ConditionRef, {active}, CFG::BranchCondition::ExecNonZero);
+  f.block = body;
+  const auto key = f.Emit(ValueOpcode::ReadFirstLane, {selected, active});
+  const auto equal = f.Emit(ValueOpcode::IEqual32, {key, selected});
+  const auto writing = f.Emit(ValueOpcode::LogicalAnd, {active, equal});
+  const auto offset = f.Emit(ValueOpcode::ShiftLeftLogical32, {key, Value(4u)});
+  std::array<Value, 4> descriptor;
+  for (uint32_t i = 0; i < descriptor.size(); ++i)
+    descriptor[i] = f.Emit(ValueOpcode::ReadConstBuffer, {heap, offset},
+        f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = i * 4u,
+                     .component_index = i, .component_count = 4u}, 0x14f0u));
+  const auto data = f.Emit(ValueOpcode::CompositeConstructU32x4, {word, word, word, word});
+  f.Emit(ValueOpcode::StoreBufferU32x4, {f.Buffer(descriptor), lane, Value(0u), Value(0u), data, writing},
+         f.AddMemory({.kind = ResourceKind::Buffer, .data_dwords = 4u, .component_count = 4u, .idxen = true},
+                     0x6acu));
+  f.PlanAndTrack();
+  auto plan = ExtractResourcePlan(f.program);
+  LinearTestMemory memory;
+  const auto material_base = static_cast<uint32_t>(memory.base);
+  const auto heap_base = material_base + 512u;
+  std::array<uint32_t, 8> data_words{material_base, 176u << 16u, 2u, 0x5204u,
+                                     heap_base, 16u << 16u, 196608u, 0x5204u};
+  SrtRuntime runtime{.user_data = data_words, .userdata = &memory,
+                     .read_specialization_memory = ReadLinearTestMemory};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  memory.words[15] = 0xab000002u;
+  memory.words[44u + 15u] = 0xcd000002u;
+  const uint32_t row = (heap_base - material_base) / 4u + 2u * 4u;
+  const auto bounded = [&](uint32_t stride) {
+    const std::array<uint32_t, 4> target{0x100000u, stride << 16u, 32u, 0x5204u};
+    std::copy(target.begin(), target.end(), memory.words.begin() + row);
+    if (!MaterializeResources(plan, runtime, snapshot, specialization)) return std::optional<bool>{};
+    bool record_bound = false;
+    for (const auto& buffer : specialization.buffers)
+      if ((buffer.packed_stride & 0x3fffu) == stride)
+        record_bound |= (buffer.packed_stride & PackedStrideRecordBound) != 0u;
+    return std::optional<bool>{record_bound};
+  };
+  Check(bounded(8u) == std::optional<bool>{true},
+        "a structured record shorter than the store was refused or kept its out-of-record dwords");
+  Check(bounded(16u) == std::optional<bool>{false}, "a record covering the store gained a record bound");
+  Check(!bounded(6u).has_value(), "a misaligned record stride was accepted for a dword store");
+}
+
 void TestGpuSelectedFormattedRecordStore() {
   namespace Prospero = Libs::Graphics::Prospero;
   enum class Prefix { None, Forward, Reversed, Lane, TwoAxes };
@@ -9698,6 +9762,7 @@ int main() {
     Run("GPU-selected buffer records", TestGpuSelectedBufferRecords);
     Run("workgroup-selected buffer records", TestWorkgroupSelectedBufferRecords);
     Run("packed material buffer store", TestPackedMaterialBufferStore);
+    Run("indexed store record bound", TestIndexedStoreRecordBound);
     Run("GPU-selected formatted record store", TestGpuSelectedFormattedRecordStore);
     Run("finite buffer selection", TestFiniteBufferSelection);
     Run("guarded carried buffer key", TestGuardedCarriedBufferKey);
