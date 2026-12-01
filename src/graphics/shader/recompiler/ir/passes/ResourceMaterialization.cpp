@@ -1145,16 +1145,26 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			return SpecializationFail("indirect image specialization has an invalid key mapping");
 		}
 		uint32_t exemplar       = ImageResource::NoIndirectImage;
+		uint32_t first_typed    = ImageResource::NoIndirectImage;
 		uint32_t resource_count = 0;
 		for (uint32_t resource = 0; resource < specialization.images.size(); resource++) {
 			if (specialization.images[resource].indirect_root != root_index) {
 				continue;
 			}
 			resource_count++;
+			if (NullImageDescriptor(snapshot.images[resource])) {
+				continue;
+			}
+			if (first_typed == ImageResource::NoIndirectImage) {
+				first_typed = resource;
+			}
 			if (exemplar == ImageResource::NoIndirectImage &&
-			    !NullImageDescriptor(snapshot.images[resource])) {
+			    specialization.images[resource].dimension == program.info.images[root_index].dimension) {
 				exemplar = resource;
 			}
+		}
+		if (exemplar == ImageResource::NoIndirectImage) {
+			exemplar = first_typed;
 		}
 		if (resource_count < 2u || exemplar == ImageResource::NoIndirectImage) {
 			return SpecializationFail("indirect image specialization has no typed candidate");
