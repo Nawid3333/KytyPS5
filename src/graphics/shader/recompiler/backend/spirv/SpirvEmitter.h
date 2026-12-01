@@ -15,6 +15,7 @@ struct Profile {
 	bool native_float_min_max = false; // NMin/NMax give the guest's NaN and signed-zero results.
 	// OpReadClockKHR Device tick in picoseconds; 0 without shaderDeviceClock.
 	uint32_t device_clock_period_ps = 0;
+	bool     subgroup_clock         = false;
 	// Storage buffer elements past the descriptor range, to the byte, read zero and drop writes.
 	bool robust_buffer_access = false;
 	// 8 and 8_8 sRGB textures sample through sRGB views; without one the shader decodes them.

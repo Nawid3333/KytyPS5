@@ -545,6 +545,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    (graphics.GetFormatProperties(vk::Format::eR4G4B4A4UnormPack16).optimalTilingFeatures &
 	     blended_target) == blended_target;
 	// The device clock ticks at timestampPeriod nanoseconds.
+	graphics.subgroup_clock_enabled = shader_clock.shaderSubgroupClock;
 	if (shader_clock.shaderDeviceClock) {
 		graphics.device_clock_period_ps = static_cast<uint32_t>(
 		    std::lround(graphics.physical_device_properties.limits.timestampPeriod * 1000.0f));
@@ -681,7 +682,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		create.unlink<vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT>();
 	}
 	if (!graphics.maintenance8_enabled) create.unlink<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
-	if (graphics.device_clock_period_ps == 0u) {
+	if (graphics.device_clock_period_ps == 0u && !graphics.subgroup_clock_enabled) {
 		create.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
 	}
 	if (!graphics.conditional_rendering_enabled) {
