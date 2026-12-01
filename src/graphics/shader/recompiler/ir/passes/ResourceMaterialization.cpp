@@ -314,8 +314,10 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 		value.dwords[2] = static_cast<uint32_t>((raw_indexed_end + descriptor.Stride() - 1u) /
 		                                        descriptor.Stride());
 	} else if ((!indexed && descriptor.Stride() != 1u) ||
-	           (indexed && resource.max_byte_extent != 1u && (descriptor.Stride() & 3u) != 0u)) {
-		return SpecializationFail("indirect buffer stores require byte addressing or dword-aligned records");
+	           (indexed && resource.max_byte_extent != 1u && (descriptor.Stride() & 3u) != 0u) ||
+	           (indexed && resource.atomic && descriptor.Stride() < resource.max_byte_extent)) {
+		return SpecializationFail(
+		    "indirect buffer stores require byte addressing, dword-aligned records and atomics within one record");
 	}
 	return true;
 }

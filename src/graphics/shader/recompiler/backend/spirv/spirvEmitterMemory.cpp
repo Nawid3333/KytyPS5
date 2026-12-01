@@ -1157,6 +1157,10 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	                             EmitAddU32(state, first, ConstantU32(state, 4))));
 	// The 64-bit alias requires the entire pair; partial and swizzled reads retain DWORD bounds.
 	atomic = AndCondition(state, atomic, EmitMemoryElementInBounds(state, wide, index));
+	if ((state.program.info.buffers[mem.resource].packed_stride & IR::PackedStrideRecordBound) != 0u) {
+		atomic = AndCondition(state, atomic,
+		    BufferIndexInBounds(ctx, inst, RebaseRawComponent(mem, 1), resource, ConstantBool(state, true)));
+	}
 	const auto atomic_label = state.builder.AllocateId(), scalar_label = state.builder.AllocateId();
 	const auto merge = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
