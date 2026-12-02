@@ -1256,11 +1256,15 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    image.conversion_format != image_class.conversion_format ||
 			    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
 				std::string lab = fmt::format(
-				    "indirect image table at pc 0x{:08x} has incompatible candidates: failing=c{} exemplar=c{} "
-				    "base_dim={} unfiltered={} storage_swizzle={} leading={} same={} prefix={} unfiltered_ok={}",
+				    "indirect image table at pc 0x{:08x} has incompatible candidates: failing=c{} "
+				    "exemplar=c{} "
+				    "base_dim={} unfiltered={} storage_swizzle={} leading={} same={} prefix={} "
+				    "unfiltered_ok={} "
+				    "indexed_table={} lab_null={}",
 				    program.info.images[root_index].first_use_pc, candidate, exemplar,
 				    static_cast<int>(base.dimension), base.unfiltered_access_only, storage_swizzle,
-				    leading_coordinates, same_coordinates, prefix_coordinates, unfiltered_coordinates);
+				    leading_coordinates, same_coordinates, prefix_coordinates,
+				    unfiltered_coordinates, indexed_table_candidates, g_lab_null_unreadable);
 				for (uint32_t c = 0; c < specialization.images.size(); c++) {
 					const auto& entry = specialization.images[c];
 					if (entry.indirect_root != root_index) {

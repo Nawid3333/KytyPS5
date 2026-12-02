@@ -49,7 +49,6 @@ void        LabAllowNullUnreadable(bool allow);
 
 namespace {
 thread_local uint64_t g_lab_shader_hash = 0;
-constexpr std::array<uint64_t, 2> LAB_2385_TABLE_SHADERS = {0xb48b2f957cecbcdcull, 0x398a115719ccbbf1ull};
 
 void LabMaterializeExit() {
 	EXIT("[lab-2385] shader resource materialization failed: shader=0x%016" PRIx64 " %s\n", g_lab_shader_hash,
@@ -347,8 +346,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	m_lookup_key.stage           = options.stage;
 	m_lookup_key.hash            = params.hash;
 	g_lab_shader_hash            = params.hash;
-	ShaderRecompiler::IR::LabAllowNullUnreadable(
-	    std::ranges::find(LAB_2385_TABLE_SHADERS, params.hash) != LAB_2385_TABLE_SHADERS.end());
+	ShaderRecompiler::IR::LabAllowNullUnreadable(true);
 	m_lookup_key.user_data_count = params.user_data_count;
 	BuildStageStaticKey(input_info, m_lookup_key.static_state);
 	auto entry = m_program_cache.find(m_lookup_key);
