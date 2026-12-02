@@ -1868,8 +1868,8 @@ private:
 	}
 
 	bool SplitRecordOffset(Value index, Value voffset, Value active, uint32_t& offset) const {
-		const auto* low   = voffset.Resolve().TryInstruction();
-		const auto* shift = index.Resolve().TryInstruction();
+		const auto* low   = ActiveValue(voffset, active).TryInstruction();
+		const auto* shift = ActiveValue(index, active).TryInstruction();
 		uint32_t    mask = 0, bits = 0;
 		if (low == nullptr || shift == nullptr || low->GetOpcode() != ValueOpcode::BitwiseAnd32 ||
 		    shift->GetOpcode() != ValueOpcode::ShiftRightLogical32 || shift->NumArgs() != 2u ||
