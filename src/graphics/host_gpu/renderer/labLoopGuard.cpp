@@ -752,10 +752,10 @@ namespace Libs::Graphics::Lab {
 
 namespace {
 
-constexpr std::array<uint64_t, 8> GuardedShaders = {0xb37644325c6f10c6ull, 0x0dcde952329c979full,
-                                                    0xcb0022ea5c2fc0cdull, 0x3e0139723a1fb10full,
-                                                    0xc932a6d991d896a3ull, 0x3c3f6c433c676d9eull,
-                                                    0x9774fa157393a694ull, 0x8c9ee79c4e9a9afaull};
+constexpr std::array<uint64_t, 9> GuardedShaders = {
+    0xb37644325c6f10c6ull, 0x0dcde952329c979full, 0xcb0022ea5c2fc0cdull,
+    0x3e0139723a1fb10full, 0xc932a6d991d896a3ull, 0x3c3f6c433c676d9eull,
+    0x9774fa157393a694ull, 0x8c9ee79c4e9a9afaull, 0x9a399ffb083f1defull};
 
 std::mutex                     g_bind_logged_mutex;
 std::unordered_set<VkShaderModule> g_bind_logged;
