@@ -125,6 +125,33 @@ static void LabLogBind(uint64_t module, uint32_t index, const PreparedBindings::
 	    module, index, resource.first_use_pc, source.address, source.size, resource.read, resource.written));
 }
 
+static void LabLogVsharp(uint64_t module, uint32_t resource, const ShaderBufferResource& descriptor,
+                         const ShaderRecompiler::IR::BufferResource& metadata, uint64_t size) {
+	using Key = std::tuple<uint64_t, uint32_t, uint32_t, uint32_t, uint8_t>;
+	static std::mutex    mutex;
+	static std::set<Key> seen;
+	constexpr size_t     MaxLogged = 16384;
+	std::lock_guard      lock(mutex);
+	if (seen.size() >= MaxLogged || !seen.emplace(module, resource, descriptor.PackedStride(),
+	                                              descriptor.NumRecords(), descriptor.OutOfBounds())
+	                                     .second) {
+		return;
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[lab-2349] module {:016x} resource {} vsharp {:08x} {:08x} {:08x} {:08x} base 0x{:x} "
+	    "stride {} records {} oob {} add_tid {} swizzle {} index_stride {} fmt {} size 0x{:x} "
+	    "shader packed_stride 0x{:x} max_index {} max_extent 0x{:x} read {} written {}\n",
+	    module, resource, descriptor.fields[0], descriptor.fields[1], descriptor.fields[2],
+	    descriptor.fields[3], descriptor.Base48(), static_cast<unsigned>(descriptor.Stride()),
+	    descriptor.NumRecords(), static_cast<unsigned>(descriptor.OutOfBounds()),
+	    static_cast<unsigned>(descriptor.AddTid()),
+	    static_cast<unsigned>(descriptor.SwizzleEnabled()),
+	    static_cast<unsigned>(descriptor.IndexStride()),
+	    static_cast<unsigned>(descriptor.RawFormat()), size, metadata.packed_stride,
+	    metadata.max_index, metadata.max_byte_extent, static_cast<unsigned>(metadata.read),
+	    static_cast<unsigned>(metadata.written)));
+}
+
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset) {
@@ -800,6 +827,7 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
 			const auto address = descriptor.Base48();
 			auto size = BufferBindingSize(metadata, descriptor);
+			LabLogVsharp(prepared.runtime->module->id, resource, descriptor, metadata, size);
 			if (address == 0 || size == 0) {
 				source = {};
 				continue;
