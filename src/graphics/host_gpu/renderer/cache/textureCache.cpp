@@ -650,8 +650,10 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	    binding == BindingType::Texture && cached.info.IsDepth() && !cached.info.HasStencil() &&
 	    !requested.IsVolume() && requested.samples == cached.info.samples &&
 	    IsSupportedSampledDepthFormat(cached.info.pixel_format, requested.pixel_format);
+	const bool wider_target =
+	    binding == BindingType::DepthTarget && requested.extent.width > cached.info.extent.width;
 	bool recreate = cached.info.resources < requested.resources ||
-	                requested.IsVolume() != cached.info.IsVolume();
+	                requested.IsVolume() != cached.info.IsVolume() || wider_target;
 	switch (binding) {
 		case BindingType::Texture:
 			recreate |= requested.IsDepth() && !cached.info.IsDepth();
@@ -692,7 +694,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	}
 	// The copy below covers only the cached layers and levels; the rest start from guest memory.
 	if (info.resources.levels > cached.info.resources.levels ||
-	    info.resources.layers > cached.info.resources.layers) {
+	    info.resources.layers > cached.info.resources.layers || wider_target) {
 		InitializeImage(replacement_id);
 	}
 	if (cached.backing.samples == replacement.backing.samples) {
@@ -719,7 +721,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		           "TextureCache: unsupported unequal-sample depth overlap copy (%u -> %u)\n",
 		           cached.backing.samples, replacement.backing.samples);
 	}
-	if (grow_depth) {
+	if (grow_depth || wider_target) {
 		// The grown image keeps the pending HTile clears of every slice.
 		const auto metadata = m_surface_metas.find(info.metadata.range.address);
 		if (metadata != m_surface_metas.end() && metadata->second.owner == cached_id) {
