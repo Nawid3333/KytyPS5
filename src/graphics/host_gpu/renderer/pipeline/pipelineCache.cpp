@@ -40,6 +40,10 @@
 
 namespace Libs::Graphics {
 
+namespace ShaderRecompiler::IR {
+std::string Diag2659TakeFailures();
+} // namespace ShaderRecompiler::IR
+
 namespace {
 
 constexpr auto DriverCacheSaveInterval = std::chrono::minutes {1};
@@ -387,6 +391,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			    "[diag-2659] failed shader={}_{:016x} code_words={} user_data_count={}\n",
 			    ShaderRecompiler::StageName(options.stage), params.hash, params.code.size(),
 			    params.user_data_count);
+			dump += ShaderRecompiler::IR::Diag2659TakeFailures();
 			for (uint32_t i = 0; i < params.user_data_count; i += 8u) {
 				dump += fmt::format("[diag-2659] user_data {:02}:", i);
 				for (uint32_t j = i; j < std::min(i + 8u, params.user_data_count); ++j)

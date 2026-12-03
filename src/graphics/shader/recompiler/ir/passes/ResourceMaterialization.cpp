@@ -14,7 +14,9 @@
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
+#include <string>
 #include <unordered_set>
+#include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -30,9 +32,14 @@ namespace {
 
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
+constexpr size_t         DiagFailureLogLimit = 16384;
+thread_local std::string g_diag_2659_failures;
+
 bool SpecializationFail(std::string_view message) {
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
+	if (g_diag_2659_failures.size() > DiagFailureLogLimit) g_diag_2659_failures.clear();
+	g_diag_2659_failures += fmt::format("[diag-2659] reason: {}\n", message);
 	return false;
 }
 
@@ -2219,6 +2226,10 @@ bool LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan) {
 	Reader reader {bytes};
 	IoPlan(reader, plan);
 	return reader.ok && reader.bytes.empty() && DerivePlanState(plan);
+}
+
+std::string Diag2659TakeFailures() {
+	return std::exchange(g_diag_2659_failures, {});
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR
