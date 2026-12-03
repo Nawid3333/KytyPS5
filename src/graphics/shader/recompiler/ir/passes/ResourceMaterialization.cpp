@@ -649,7 +649,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		if ((selector != nullptr && (byte_keys || !selector_keys->resolved) &&
 		     !WalkedDescriptor(program, selector->source, material_value)) ||
 		    !WalkedDescriptor(program, indirect.table_source, table_value)) {
-			return false;
+			return failed("table or selector source walk");
 		}
 		if (table_value.dword_count == 2u) {
 			table_base = (static_cast<uint64_t>(table_value.dwords[1]) << 32u) | table_value.dwords[0];
@@ -662,13 +662,14 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			table_base = table.Base48();
 			table_size = table.GetSize();
 		} else {
-			return false;
+			return failed("table descriptor decode");
 		}
 		if (byte_keys && table_size > UINT32_MAX) return failed("table geometry");
 		bool use_selector = selector != nullptr;
 		if (absolute_offsets && selector != nullptr) {
 			ShaderBufferResource material;
-			if (!DecodeBufferDescriptor(material_value, material)) return false;
+			if (!DecodeBufferDescriptor(material_value, material))
+				return failed("selector material decode");
 			use_selector = CanReadIndexedSelector(material, selector->offset);
 			if (use_selector && material.Format() != Prospero::BufferFormat::kInvalid &&
 			    material.NumRecords() != 0u && selector->offset < material.Stride()) {
@@ -705,7 +706,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			                                       : uint64_t {1} << 32u;
 			if (!indirect.key_count.IsEmpty()) {
 				uint32_t key_count = 0u;
-				if (!EvaluateIndirectCount(program, indirect, runtime, key_count)) return false;
+				if (!EvaluateIndirectCount(program, indirect, runtime, key_count))
+					return failed("bounded key count");
 				domain = std::min(domain, uint64_t {key_count});
 			}
 			if (indexed_pointer &&
@@ -788,7 +790,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 							    uint64_t {child} * pointer->stride + pointer->offset, descriptor_bytes);
 					} else if (!image_heap) {
 						if (!ReadScalarTable(table_base, table_size, table_offset, runtime,
-						                     std::span(candidate.dwords).first(read_dwords))) return false;
+						                     std::span(candidate.dwords).first(read_dwords)))
+							return read_failed("bounded table descriptor read", word, child,
+							                   table_base, table_offset, descriptor_bytes);
 					} else {
 						const auto table_word = table_offset / 4u;
 						std::copy_n(heap_words.begin() + table_word,
@@ -821,15 +825,18 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		if (selector == nullptr) {
 			uint32_t key_count = 0;
 			uint32_t first_key = 0;
-			if (!EvaluateIndirectCount(program, indirect, runtime, key_count)) return false;
+			if (!EvaluateIndirectCount(program, indirect, runtime, key_count))
+				return failed("key count");
 			if (!indirect.selector_first.IsEmpty() && !WalkedValue(program, indirect.selector_first, first_key))
-				return false;
+				return failed("first key");
 			if (indirect.table_stride == 0u || key_count > MaxIndirectDescriptorProbes ||
 			    (indirect.selector_first.IsEmpty() && key_count != 0u &&
 			         uint64_t {indirect.table_offset} + indirect.table_immediate +
 			         uint64_t {key_count - 1u} * indirect.table_stride + descriptor_bytes >
 			             UINT32_MAX + 1ull)) {
-				return false;
+				return failed("key range",
+				              fmt::format("key_count={} first_key={} limit={}", key_count,
+				                          first_key, MaxIndirectDescriptorProbes));
 			}
 			keys.resize(key_count);
 			std::iota(keys.begin(), keys.end(), first_key);
@@ -842,9 +849,11 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 			}
 		} else {
-			if (!indirect.selector_mask.IsEmpty() && table_value.dword_count != 2u) return false;
+			if (!indirect.selector_mask.IsEmpty() && table_value.dword_count != 2u)
+				return failed("selector mask table");
 			if (!selector_keys->resolved) {
-				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys)) return false;
+				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys))
+					return failed("selector keys");
 				selector_keys->resolved = true;
 			}
 		}
@@ -884,7 +893,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				return read_failed("table descriptor read", key, 0u, table_base, table_offset, descriptor_bytes);
 			}
 		} else if (!WalkedDescriptor(program, sources[entry], candidate)) {
-			return false;
+			return failed("source walk", fmt::format("entry={}", entry));
 		}
 		if (!normalize(candidate))
 			return normalization_failed(table_offset, key, indirect.table_stride, "key");

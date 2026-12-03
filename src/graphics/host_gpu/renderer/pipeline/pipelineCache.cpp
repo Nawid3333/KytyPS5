@@ -381,8 +381,28 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
 		}).first;
 		auto& program = entry->second;
-		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
-		    program.resource_plan, runtime, program.resources, program.specialization));
+		if (!ShaderRecompiler::IR::MaterializeResources(
+		        program.resource_plan, runtime, program.resources, program.specialization)) {
+			auto dump = fmt::format(
+			    "[diag-2659] failed shader={}_{:016x} code_words={} user_data_count={}\n",
+			    ShaderRecompiler::StageName(options.stage), params.hash, params.code.size(),
+			    params.user_data_count);
+			for (uint32_t i = 0; i < params.user_data_count; i += 8u) {
+				dump += fmt::format("[diag-2659] user_data {:02}:", i);
+				for (uint32_t j = i; j < std::min(i + 8u, params.user_data_count); ++j)
+					dump += fmt::format(" {:08x}", params.user_data[j]);
+				dump += '\n';
+			}
+			for (size_t i = 0; i < params.code.size(); i += 8u) {
+				dump += fmt::format("[diag-2659] code {:05x}:", i * sizeof(uint32_t));
+				for (size_t j = i; j < std::min<size_t>(i + 8u, params.code.size()); ++j)
+					dump += fmt::format(" {:08x}", params.code[j]);
+				dump += '\n';
+			}
+			Log::WriteToConsoleAndLog(dump);
+			EXIT("[diag-2659] shader resource materialization failed: shader=0x%016" PRIx64 "\n",
+			     params.hash);
+		}
 	} else if (source_changed) {
 		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data)) {
