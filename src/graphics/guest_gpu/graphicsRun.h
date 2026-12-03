@@ -16,6 +16,7 @@
 #include <semaphore>
 #include <span>
 #include <thread>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -60,6 +61,8 @@ private:
 		Pm4Execution              execution;
 		bool                      blocked         = false;
 		uint64_t                  flip_request_id = 0;
+		std::vector<uint32_t>     lab_copy;
+		bool                      lab_checked = false;
 	};
 
 	void              Enqueue(Submission submission);

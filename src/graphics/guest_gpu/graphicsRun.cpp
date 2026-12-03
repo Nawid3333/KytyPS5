@@ -117,6 +117,7 @@ void GuestGpu::Submit(std::span<const uint32_t> commands) {
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 0;
 	submission.commands = commands;
+	submission.lab_copy.assign(commands.begin(), commands.end());
 	Enqueue(std::move(submission));
 }
 
@@ -130,6 +131,7 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 1 + compute_queue;
 	submission.commands = commands;
+	submission.lab_copy.assign(commands.begin(), commands.end());
 	Enqueue(std::move(submission));
 }
 
@@ -518,6 +520,27 @@ bool GuestGpu::Process(Submission& submission) {
 
 	switch (submission.type) {
 		case SubmissionType::Commands:
+			if (!submission.lab_checked) {
+				submission.lab_checked = true;
+				static std::atomic<uint32_t> lab_reports {0};
+				const auto&                  copy = submission.lab_copy;
+				const auto                   now  = submission.commands;
+				for (size_t i = 0; i < copy.size() && i < now.size(); i++) {
+					if (copy[i] != now[i]) {
+						if (lab_reports.fetch_add(1) < 32) {
+							Log::WriteToConsoleAndLog(fmt::format(
+							    "[lab-2244] submission changed before execution: queue {} buffer "
+							    "0x{:016x} num_dw {} first change at 0x{:05x}: 0x{:08x} at submit, "
+							    "0x{:08x} now; dw0 0x{:08x} at submit, 0x{:08x} now\n",
+							    submission.queue_id, reinterpret_cast<uint64_t>(now.data()),
+							    now.size(), i, copy[i], now[i], copy[0], now[0]));
+						}
+						break;
+					}
+				}
+				submission.lab_copy.clear();
+				submission.lab_copy.shrink_to_fit();
+			}
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
 			if (submission.execution.MadeProgress()) {
