@@ -8057,6 +8057,73 @@ public:
                       vk::Extent3D{9, 1, 1},
               "a smaller render area replaced its compatible larger backing");
 
+      constexpr uint64_t depth_growth_offset = 0x2410000;
+      constexpr uint64_t depth_growth_size = 0x10000;
+      constexpr uint64_t depth_growth_htile_offset = 0x2420000;
+      constexpr uint64_t depth_growth_htile_size = 0x1000;
+      constexpr uint32_t depth_growth_guest_column = 8;
+      constexpr float depth_growth_guest_value = 0.75f;
+      std::memcpy(memory + depth_growth_offset +
+                      depth_growth_guest_column * sizeof(float),
+                  &depth_growth_guest_value, sizeof(float));
+      auto narrow_depth = MakeLinearDesc(
+          base + depth_growth_offset, depth_growth_size, vk::Format::eD32Sfloat,
+          Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+          {1, 1, 1}, 1, sizeof(float), 1);
+      narrow_depth.type = BindingType::DepthTarget;
+      narrow_depth.info.pitch = 128;
+      narrow_depth.info.UpdateSize();
+      narrow_depth.info.metadata.kind = ImageMetadataKind::Htile;
+      narrow_depth.info.metadata.range = {base + depth_growth_htile_offset,
+                                          depth_growth_htile_size};
+      narrow_depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+      narrow_depth.view_info.usage =
+          vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      const auto narrow_depth_id = texture_cache.FindImage(narrow_depth);
+      const auto narrow_depth_view =
+          texture_cache.FindDepthTarget(narrow_depth_id, narrow_depth);
+      const bool narrow_depth_cleared =
+          texture_cache.ClearMeta(base + depth_growth_htile_offset);
+      vk::ClearValue narrow_depth_clear{};
+      narrow_depth_clear.depthStencil.depth = 0.5f;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), narrow_depth_id,
+          {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, narrow_depth_clear);
+      texture_cache.MarkGpuWritten(narrow_depth_id);
+
+      auto wide_depth = narrow_depth;
+      wide_depth.info.extent.width = 9;
+      wide_depth.info.UpdateSize();
+      const auto wide_depth_id = texture_cache.FindImage(wide_depth);
+      Require(name, "equal-allocation depth-target growth",
+              narrow_depth_view != nullptr && narrow_depth_cleared &&
+                  wide_depth_id != narrow_depth_id &&
+                  !TextureCacheTestAccess::Contains(texture_cache,
+                                                    narrow_depth_id) &&
+                  texture_cache.GetImage(wide_depth_id).backing.extent ==
+                      vk::Extent3D{9, 1, 1},
+              "a 9x1 depth target reused its equal-size 1x1 native backing");
+      Require(name, "depth-target growth keeps the pending HTile clear",
+              texture_cache.IsMetaCleared(base + depth_growth_htile_offset, 0),
+              "the grown depth target dropped the HTile clear of the 1x1 one");
+      Require(name, "grown depth-target texels",
+              ReadCachedTexel(name, context, wide_depth_id) ==
+                      std::vector<u32>{std::bit_cast<u32>(0.5f)} &&
+                  ReadCachedTexel(name, context, wide_depth_id,
+                                  {depth_growth_guest_column, 0, 0}) ==
+                      std::vector<u32>{
+                          std::bit_cast<u32>(depth_growth_guest_value)},
+              "the grown depth target lost the GPU-written texel or skipped guest memory");
+
+      const auto wide_depth_view =
+          texture_cache.FindDepthTarget(wide_depth_id, wide_depth);
+      Require(name, "larger depth-target backing reuse",
+              wide_depth_view != nullptr &&
+                  texture_cache.FindImage(narrow_depth) == wide_depth_id &&
+                  texture_cache.GetImage(wide_depth_id).backing.extent ==
+                      vk::Extent3D{9, 1, 1},
+              "a smaller depth target replaced its larger backing");
+
       const auto HostReadBarrier = [&](vk::Buffer buffer, uint64_t size,
                                        vk::PipelineStageFlags source_stage,
                                        vk::AccessFlags source_access) {
