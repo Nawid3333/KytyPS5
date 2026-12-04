@@ -63,11 +63,14 @@ private:
 		uint64_t                  flip_request_id = 0;
 		std::vector<uint32_t>     lab_copy;
 		bool                      lab_checked = false;
+		bool                      lab_reported  = false;
+		uint64_t                  lab_submit_us = 0;
 	};
 
 	void              Enqueue(Submission submission);
 	void              ProcessCommands();
 	bool              Process(Submission& submission);
+	void              LabScanLocked(const char* where);
 	static void       ThreadRun(void* data);
 	CommandProcessor& GetProcessor(uint32_t queue_id);
 

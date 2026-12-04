@@ -23,11 +23,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <semaphore>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -35,6 +37,67 @@ namespace Libs::Graphics {
 
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
+
+namespace {
+struct LabRingEvent {
+	uint64_t    us      = 0;
+	uint64_t    last_us = 0;
+	uint32_t    repeat  = 0;
+	size_t      tid     = 0;
+	std::string text;
+};
+std::mutex                    g_lab_ring_mutex;
+std::array<LabRingEvent, 400> g_lab_ring;
+uint32_t                      g_lab_ring_next = 0;
+std::atomic<uint32_t>         g_lab_ring_dumps {0};
+
+uint64_t LabNowUs() {
+	static const auto start = std::chrono::steady_clock::now();
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+	                                 std::chrono::steady_clock::now() - start)
+	                                 .count());
+}
+
+void LabNote(std::string text) {
+	const auto       now = LabNowUs();
+	const auto       tid = std::hash<std::thread::id> {}(std::this_thread::get_id()) & 0xffffu;
+	std::lock_guard lock(g_lab_ring_mutex);
+	if (g_lab_ring_next != 0) {
+		auto& last = g_lab_ring[(g_lab_ring_next - 1) % g_lab_ring.size()];
+		if (last.tid == tid && last.text == text) {
+			last.repeat++;
+			last.last_us = now;
+			return;
+		}
+	}
+	auto& slot   = g_lab_ring[g_lab_ring_next % g_lab_ring.size()];
+	slot.us      = now;
+	slot.last_us = now;
+	slot.repeat  = 1;
+	slot.tid     = tid;
+	slot.text    = std::move(text);
+	g_lab_ring_next++;
+}
+
+void LabDump(const std::string& why) {
+	if (g_lab_ring_dumps.fetch_add(1) >= 2) {
+		return;
+	}
+	std::lock_guard lock(g_lab_ring_mutex);
+	std::string     out = fmt::format("[lab-2244] r3 event ring ({}), oldest first, ms since start:\n", why);
+	const uint32_t  count =
+	    std::min<uint32_t>(g_lab_ring_next, static_cast<uint32_t>(g_lab_ring.size()));
+	for (uint32_t i = g_lab_ring_next - count; i != g_lab_ring_next; i++) {
+		const auto& e = g_lab_ring[i % g_lab_ring.size()];
+		out += fmt::format("[lab-2244] {:11.3f} t{:04x} {}", static_cast<double>(e.us) / 1000.0, e.tid, e.text);
+		if (e.repeat > 1) {
+			out += fmt::format(" (x{} until {:.3f})", e.repeat, static_cast<double>(e.last_us) / 1000.0);
+		}
+		out += "\n";
+	}
+	Log::WriteToConsoleAndLog(out);
+}
+} // namespace
 
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
@@ -118,6 +181,7 @@ void GuestGpu::Submit(std::span<const uint32_t> commands) {
 	submission.queue_id = 0;
 	submission.commands = commands;
 	submission.lab_copy.assign(commands.begin(), commands.end());
+	submission.lab_submit_us = LabNowUs();
 	Enqueue(std::move(submission));
 }
 
@@ -132,6 +196,7 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 	submission.queue_id = 1 + compute_queue;
 	submission.commands = commands;
 	submission.lab_copy.assign(commands.begin(), commands.end());
+	submission.lab_submit_us = LabNowUs();
 	Enqueue(std::move(submission));
 }
 
@@ -147,7 +212,9 @@ void GuestGpu::SuspendPoint() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
 	// Do not hold a queue lock while waiting: asynchronous work may be needed to
 	// process the preceding graphics frame. The first point returns immediately.
+	LabNote("P call");
 	m_suspend_point_ready.acquire();
+	LabNote("P acquired");
 	Submission submission;
 	submission.type = SubmissionType::SuspendPoint;
 	Enqueue(std::move(submission));
@@ -265,6 +332,15 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	}
 
 	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+		static thread_local std::string lab_last_wait;
+		auto lab_wait = fmt::format("W {} addr 0x{:x} val 0x{:x} ref 0x{:x} mask 0x{:x} func {}",
+		                            IsAsyncComputeQueue() ? "c" : "g", reinterpret_cast<uint64_t>(addr),
+		                            static_cast<uint64_t>(*addr), static_cast<uint64_t>(ref),
+		                            static_cast<uint64_t>(mask), func);
+		if (lab_wait != lab_last_wait) {
+			lab_last_wait = lab_wait;
+			LabNote(std::move(lab_wait));
+		}
 		SuspendPm4();
 	}
 }
@@ -396,6 +472,18 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 void GuestGpu::Enqueue(Submission submission) {
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
+	{
+		std::string what = "P enqueued";
+		if (submission.type == SubmissionType::Commands) {
+			what = fmt::format("S q{} buf 0x{:x} dw {}", submission.queue_id,
+			                   reinterpret_cast<uint64_t>(submission.commands.data()),
+			                   submission.commands.size());
+		} else if (submission.type == SubmissionType::FlipPreparation) {
+			what = fmt::format("F flip {}", submission.flip_request_id);
+		}
+		LabNote(fmt::format("{} pend q0={} all={}", what, m_queues[0].size(), m_submission_count));
+		LabScanLocked("submit");
+	}
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
 	m_work_available.Signal();
@@ -512,14 +600,51 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 }
 
+void GuestGpu::LabScanLocked(const char* where) {
+	for (auto& queue: m_queues) {
+		for (auto& pending: queue) {
+			if (pending.type != SubmissionType::Commands || pending.lab_reported ||
+			    pending.lab_copy.empty()) {
+				continue;
+			}
+			const auto count = std::min<size_t>(
+			    {pending.lab_copy.size(), pending.commands.size(), size_t {64}});
+			for (size_t i = 0; i < count; i++) {
+				if (pending.lab_copy[i] != pending.commands[i]) {
+					pending.lab_reported = true;
+					LabNote(fmt::format(
+					    "CHANGED q{} buf 0x{:x} dw {} at 0x{:x}: 0x{:08x} -> 0x{:08x}, submitted at {:.3f}, "
+					    "seen at {}",
+					    pending.queue_id, reinterpret_cast<uint64_t>(pending.commands.data()),
+					    pending.commands.size(), i, pending.lab_copy[i], pending.commands[i],
+					    static_cast<double>(pending.lab_submit_us) / 1000.0, where));
+					LabDump(fmt::format("change seen at {}", where));
+					break;
+				}
+			}
+		}
+	}
+}
+
 bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);
 
 	cp.BufferInit();
 	bool complete = true;
+	bool lab_first = false;
 
 	switch (submission.type) {
 		case SubmissionType::Commands:
+			if (!submission.lab_checked) {
+				LabNote(fmt::format("X q{} buf 0x{:x} dw {}", submission.queue_id,
+				                    reinterpret_cast<uint64_t>(submission.commands.data()),
+				                    submission.commands.size()));
+			}
+			lab_first = !submission.lab_checked;
+			{
+				Common::LockGuard lock(m_queue_mutex);
+				LabScanLocked("process");
+			}
 			if (!submission.lab_checked) {
 				submission.lab_checked = true;
 				static std::atomic<uint32_t> lab_reports {0};
@@ -535,20 +660,28 @@ bool GuestGpu::Process(Submission& submission) {
 							    submission.queue_id, reinterpret_cast<uint64_t>(now.data()),
 							    now.size(), i, copy[i], now[i], copy[0], now[0]));
 						}
+						submission.lab_reported = true;
+						LabNote(fmt::format("CHANGED q{} buf 0x{:x} at 0x{:x}, seen at first process",
+						                    submission.queue_id, reinterpret_cast<uint64_t>(now.data()), i));
+						LabDump("first process");
 						break;
 					}
 				}
-				submission.lab_copy.clear();
-				submission.lab_copy.shrink_to_fit();
 			}
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
 			if (submission.execution.MadeProgress()) {
 				cp.BufferFlush();
 			}
+			if (complete || lab_first) {
+				LabNote(fmt::format("x q{} buf 0x{:x} {}", submission.queue_id,
+				                    reinterpret_cast<uint64_t>(submission.commands.data()),
+				                    complete ? "done" : "blocked"));
+			}
 			break;
 		case SubmissionType::FlipPreparation:
 			cp.PrepareCpuFlip(submission.flip_request_id);
+			LabNote(fmt::format("f flip {} prepared", submission.flip_request_id));
 			break;
 		case SubmissionType::SuspendPoint:
 			// Age caches at the frame boundary, not once per command list.
@@ -558,6 +691,7 @@ bool GuestGpu::Process(Submission& submission) {
 			// Like completion labels, the point has executed once the CP has submitted every
 			// packet before it, without waiting for the host GPU.
 			m_suspend_point_ready.release();
+			LabNote("p processed");
 			break;
 	}
 
@@ -1012,6 +1146,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	if (data_sel == 0 && !interrupt) {
 		return;
 	}
+	LabNote(fmt::format("L {} addr 0x{:x} sel {} int {} data 0x{:x}", IsAsyncComputeQueue() ? "c" : "g",
+	                    reinterpret_cast<uint64_t>(address), data_sel, interrupt_selector, data));
 
 	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
 	m_renderer.GetOcclusionQueries().Publish();
