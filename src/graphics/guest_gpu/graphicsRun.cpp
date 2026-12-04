@@ -39,6 +39,12 @@ static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
 static thread_local std::vector<uint64_t>* g_lab_op_us    = nullptr;
 static thread_local std::vector<uint32_t>* g_lab_op_count = nullptr;
+static thread_local uint64_t              g_lab_busy_start = 0;
+static thread_local uint64_t              g_lab_busy_next  = 0;
+static std::atomic<uint64_t>              g_lab_cur_buf {0};
+static std::atomic<uint64_t>              g_lab_cur_off {0};
+static std::atomic<uint32_t>              g_lab_cur_op {0};
+static std::atomic<uint64_t>              g_lab_cur_us {0};
 
 namespace {
 struct LabRingEvent {
@@ -99,6 +105,11 @@ void LabDump(const std::string& why) {
 			                   static_cast<double>(e.last_us) / 1000.0);
 		}
 		out += "\n";
+	}
+	if (const auto since = g_lab_cur_us.load(); since != 0) {
+		out += fmt::format("[lab-2244] in flight: op 0x{:02x} buf 0x{:x} off 0x{:x} running {:.3f} ms\n",
+		                   g_lab_cur_op.load(), g_lab_cur_buf.load(), g_lab_cur_off.load(),
+		                   static_cast<double>(LabNowUs() - since) / 1000.0);
 	}
 	Log::WriteToConsoleAndLog(out);
 }
@@ -815,8 +826,10 @@ bool GuestGpu::Process(Submission& submission) {
 					}
 				}
 			}
-			g_lab_op_us    = &submission.lab_op_us;
-			g_lab_op_count = &submission.lab_op_count;
+			g_lab_op_us      = &submission.lab_op_us;
+			g_lab_op_count   = &submission.lab_op_count;
+			g_lab_busy_start = submission.lab_start_us;
+			g_lab_busy_next  = LabSlowBufferUs * (1u + (LabNowUs() - submission.lab_start_us) / LabSlowBufferUs);
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
 			g_lab_op_us    = nullptr;
@@ -998,12 +1011,24 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			m_renderer.GetBufferCache().EndDrawWindow();
 		}
 		const auto lab_packet_us = LabNowUs();
+		g_lab_cur_buf.store(reinterpret_cast<uint64_t>(packet - cursor.offset_dw));
+		g_lab_cur_off.store(cursor.offset_dw);
+		g_lab_cur_op.store(opcode);
+		g_lab_cur_us.store(lab_packet_us);
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+		g_lab_cur_us.store(0);
 		const auto lab_us = LabNowUs() - lab_packet_us;
 		if (g_lab_op_us != nullptr) {
 			(*g_lab_op_us)[opcode] += lab_us;
 			(*g_lab_op_count)[opcode]++;
+			if (const auto lab_busy = LabNowUs() - g_lab_busy_start; lab_busy >= g_lab_busy_next) {
+				LabNote(fmt::format("busy buf 0x{:x} for {:.3f} ms: {}",
+				                    reinterpret_cast<uint64_t>(packet - cursor.offset_dw),
+				                    static_cast<double>(lab_busy) / 1000.0,
+				                    LabOpSummary(*g_lab_op_us, *g_lab_op_count)));
+				g_lab_busy_next = LabSlowBufferUs * (1u + lab_busy / LabSlowBufferUs);
+			}
 		}
 		if (lab_us >= LabSlowPacketUs) {
 			LabNote(fmt::format("slow packet op 0x{:02x} buf 0x{:x} off 0x{:x} took {:.3f} ms",
