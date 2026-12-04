@@ -65,6 +65,10 @@ private:
 		bool                      lab_checked   = false;
 		bool                      lab_reported  = false;
 		uint64_t                  lab_submit_us = 0;
+		std::vector<uint64_t>     lab_op_us;
+		std::vector<uint32_t>     lab_op_count;
+		uint64_t                  lab_start_us = 0;
+		uint64_t                  lab_flush_us = 0;
 	};
 
 	void              Enqueue(Submission submission);

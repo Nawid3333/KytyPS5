@@ -37,6 +37,8 @@ namespace Libs::Graphics {
 
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
+static thread_local std::vector<uint64_t>* g_lab_op_us    = nullptr;
+static thread_local std::vector<uint32_t>* g_lab_op_count = nullptr;
 
 namespace {
 struct LabRingEvent {
@@ -85,7 +87,7 @@ void LabDump(const std::string& why) {
 	}
 	std::lock_guard lock(g_lab_ring_mutex);
 	std::string     out =
-	    fmt::format("[lab-2244] r4 event ring ({}), oldest first, ms since start:\n", why);
+	    fmt::format("[lab-2244] r5 event ring ({}), oldest first, ms since start:\n", why);
 	const uint32_t count =
 	    std::min<uint32_t>(g_lab_ring_next, static_cast<uint32_t>(g_lab_ring.size()));
 	for (uint32_t i = g_lab_ring_next - count; i != g_lab_ring_next; i++) {
@@ -102,6 +104,27 @@ void LabDump(const std::string& why) {
 }
 
 constexpr uint64_t LabSlowPacketUs = 100000;
+constexpr uint64_t LabSlowBufferUs = 500000;
+constexpr size_t   LabTopOps       = 5;
+constexpr size_t   LabOpCount      = 256;
+
+std::string LabOpSummary(const std::vector<uint64_t>& us, const std::vector<uint32_t>& count) {
+	std::vector<uint32_t> ops;
+	for (uint32_t op = 0; op < us.size(); op++) {
+		if (count[op] != 0) {
+			ops.push_back(op);
+		}
+	}
+	const auto top = std::min(ops.size(), LabTopOps);
+	std::partial_sort(ops.begin(), ops.begin() + static_cast<std::ptrdiff_t>(top), ops.end(),
+	                  [&](uint32_t a, uint32_t b) { return us[a] > us[b]; });
+	std::string out;
+	for (size_t i = 0; i < top; i++) {
+		out += fmt::format("{}op 0x{:02x} {}x {:.3f} ms", i == 0 ? "" : ", ", ops[i], count[ops[i]],
+		                   static_cast<double>(us[ops[i]]) / 1000.0);
+	}
+	return out;
+}
 constexpr uint64_t LabSlowFaultUs  = 20000;
 constexpr uint64_t LabFaultPage    = 0x4000;
 constexpr uint32_t LabHeadWords    = 64;
@@ -444,6 +467,7 @@ void CommandProcessor::BufferWait() {
 
 void CommandProcessor::WaitForRewind(bool valid) {
 	if (!valid) {
+		LabNote(fmt::format("R {} rewind not armed", IsAsyncComputeQueue() ? "c" : "g"));
 		SuspendPm4();
 	}
 }
@@ -493,6 +517,8 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	if (signal) {
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
+		LabNote(fmt::format("M {} semaphore 0x{:x} zero", IsAsyncComputeQueue() ? "c" : "g",
+		                    reinterpret_cast<uint64_t>(counter)));
 		SuspendPm4();
 	} else {
 		(*counter)--;
@@ -756,6 +782,9 @@ bool GuestGpu::Process(Submission& submission) {
 	switch (submission.type) {
 		case SubmissionType::Commands:
 			if (!submission.lab_checked) {
+				submission.lab_op_us.assign(LabOpCount, 0);
+				submission.lab_op_count.assign(LabOpCount, 0);
+				submission.lab_start_us = LabNowUs();
 				LabNote(fmt::format("X q{} buf 0x{:x} dw {}", submission.queue_id,
 				                    reinterpret_cast<uint64_t>(submission.commands.data()),
 				                    submission.commands.size()));
@@ -786,10 +815,16 @@ bool GuestGpu::Process(Submission& submission) {
 					}
 				}
 			}
+			g_lab_op_us    = &submission.lab_op_us;
+			g_lab_op_count = &submission.lab_op_count;
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
+			g_lab_op_us    = nullptr;
+			g_lab_op_count = nullptr;
 			if (submission.execution.MadeProgress()) {
+				const auto lab_flush = LabNowUs();
 				cp.BufferFlush();
+				submission.lab_flush_us += LabNowUs() - lab_flush;
 			}
 			if (complete) {
 				LabPendingRemove(submission.commands);
@@ -798,6 +833,16 @@ bool GuestGpu::Process(Submission& submission) {
 				LabNote(fmt::format("x q{} buf 0x{:x} {}", submission.queue_id,
 				                    reinterpret_cast<uint64_t>(submission.commands.data()),
 				                    complete ? "done" : "blocked"));
+			}
+			if (complete && !submission.lab_op_us.empty()) {
+				if (const auto lab_took = LabNowUs() - submission.lab_start_us;
+				    lab_took >= LabSlowBufferUs) {
+					LabNote(fmt::format("slow buf 0x{:x} took {:.3f} ms, flush {:.3f} ms: {}",
+					                    reinterpret_cast<uint64_t>(submission.commands.data()),
+					                    static_cast<double>(lab_took) / 1000.0,
+					                    static_cast<double>(submission.lab_flush_us) / 1000.0,
+					                    LabOpSummary(submission.lab_op_us, submission.lab_op_count)));
+				}
 			}
 			break;
 		case SubmissionType::FlipPreparation:
@@ -955,7 +1000,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto lab_packet_us = LabNowUs();
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
-		if (const auto lab_us = LabNowUs() - lab_packet_us; lab_us >= LabSlowPacketUs) {
+		const auto lab_us = LabNowUs() - lab_packet_us;
+		if (g_lab_op_us != nullptr) {
+			(*g_lab_op_us)[opcode] += lab_us;
+			(*g_lab_op_count)[opcode]++;
+		}
+		if (lab_us >= LabSlowPacketUs) {
 			LabNote(fmt::format("slow packet op 0x{:02x} buf 0x{:x} off 0x{:x} took {:.3f} ms",
 			                    opcode, reinterpret_cast<uint64_t>(packet - cursor.offset_dw),
 			                    cursor.offset_dw, static_cast<double>(lab_us) / 1000.0));
