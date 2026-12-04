@@ -46,10 +46,10 @@ struct LabRingEvent {
 	size_t      tid     = 0;
 	std::string text;
 };
-std::mutex                    g_lab_ring_mutex;
-std::array<LabRingEvent, 400> g_lab_ring;
-uint32_t                      g_lab_ring_next = 0;
-std::atomic<uint32_t>         g_lab_ring_dumps {0};
+std::mutex                     g_lab_ring_mutex;
+std::array<LabRingEvent, 1000> g_lab_ring;
+uint32_t                       g_lab_ring_next = 0;
+std::atomic<uint32_t>          g_lab_ring_dumps {0};
 
 uint64_t LabNowUs() {
 	static const auto start = std::chrono::steady_clock::now();
@@ -59,8 +59,8 @@ uint64_t LabNowUs() {
 }
 
 void LabNote(std::string text) {
-	const auto       now = LabNowUs();
-	const auto       tid = std::hash<std::thread::id> {}(std::this_thread::get_id()) & 0xffffu;
+	const auto      now = LabNowUs();
+	const auto      tid = std::hash<std::thread::id> {}(std::this_thread::get_id()) & 0xffffu;
 	std::lock_guard lock(g_lab_ring_mutex);
 	if (g_lab_ring_next != 0) {
 		auto& last = g_lab_ring[(g_lab_ring_next - 1) % g_lab_ring.size()];
@@ -80,27 +80,112 @@ void LabNote(std::string text) {
 }
 
 void LabDump(const std::string& why) {
-	if (g_lab_ring_dumps.fetch_add(1) >= 2) {
+	if (g_lab_ring_dumps.fetch_add(1) >= 4) {
 		return;
 	}
 	std::lock_guard lock(g_lab_ring_mutex);
-	std::string     out = fmt::format("[lab-2244] r3 event ring ({}), oldest first, ms since start:\n", why);
-	const uint32_t  count =
+	std::string     out =
+	    fmt::format("[lab-2244] r4 event ring ({}), oldest first, ms since start:\n", why);
+	const uint32_t count =
 	    std::min<uint32_t>(g_lab_ring_next, static_cast<uint32_t>(g_lab_ring.size()));
 	for (uint32_t i = g_lab_ring_next - count; i != g_lab_ring_next; i++) {
 		const auto& e = g_lab_ring[i % g_lab_ring.size()];
-		out += fmt::format("[lab-2244] {:11.3f} t{:04x} {}", static_cast<double>(e.us) / 1000.0, e.tid, e.text);
+		out += fmt::format("[lab-2244] {:11.3f} t{:04x} {}", static_cast<double>(e.us) / 1000.0,
+		                   e.tid, e.text);
 		if (e.repeat > 1) {
-			out += fmt::format(" (x{} until {:.3f})", e.repeat, static_cast<double>(e.last_us) / 1000.0);
+			out += fmt::format(" (x{} until {:.3f})", e.repeat,
+			                   static_cast<double>(e.last_us) / 1000.0);
 		}
 		out += "\n";
 	}
 	Log::WriteToConsoleAndLog(out);
 }
+
+constexpr uint64_t LabSlowPacketUs = 100000;
+constexpr uint64_t LabSlowFaultUs  = 20000;
+constexpr uint64_t LabFaultPage    = 0x4000;
+
+struct LabPending {
+	uint64_t start     = 0;
+	uint64_t end       = 0;
+	uint64_t submit_us = 0;
+};
+std::mutex              g_lab_pending_mutex;
+std::vector<LabPending> g_lab_pending;
+
+void LabPendingAdd(std::span<const uint32_t> commands, uint64_t submit_us) {
+	const auto      start = reinterpret_cast<uint64_t>(commands.data());
+	std::lock_guard lock(g_lab_pending_mutex);
+	g_lab_pending.push_back({start, start + commands.size_bytes(), submit_us});
+}
+
+void LabPendingRemove(std::span<const uint32_t> commands) {
+	const auto      start = reinterpret_cast<uint64_t>(commands.data());
+	std::lock_guard lock(g_lab_pending_mutex);
+	const auto      it = std::find_if(g_lab_pending.begin(), g_lab_pending.end(),
+	                                  [start](const LabPending& p) { return p.start == start; });
+	if (it != g_lab_pending.end()) {
+		g_lab_pending.erase(it);
+	}
+}
+
+bool LabPendingHit(uint64_t vaddr, uint64_t size, LabPending& hit) {
+	std::lock_guard lock(g_lab_pending_mutex);
+	for (const auto& p: g_lab_pending) {
+		if (vaddr < p.end && p.start < vaddr + size) {
+			hit = p;
+			return true;
+		}
+	}
+	return false;
+}
+
+void LabBackingWrite(uint64_t vaddr, uint64_t size) {
+	LabGuestWrite(vaddr, size, "backing");
+}
+
+std::string LabWords(const uint32_t* words, size_t count) {
+	std::string out;
+	for (size_t i = 0; i < count; i++) {
+		out += fmt::format("{}{:08x}", i == 0 ? "" : " ", words[i]);
+	}
+	return out;
+}
 } // namespace
+
+void LabGuestWrite(uint64_t vaddr, uint64_t size, const char* who) {
+	LabPending hit;
+	if (size == 0 || !LabPendingHit(vaddr, size, hit)) {
+		return;
+	}
+	LabNote(fmt::format(
+	    "K {} write 0x{:x} +0x{:x} hits pending buf 0x{:x} +0x{:x} submitted at {:.3f}", who, vaddr,
+	    size, hit.start, hit.end - hit.start, static_cast<double>(hit.submit_us) / 1000.0));
+}
+
+LabFaultScope::LabFaultScope(uint64_t vaddr, bool write)
+    : m_vaddr(vaddr), m_begin_us(LabNowUs()), m_write(write) {
+	LabPending hit;
+	m_hit = LabPendingHit(vaddr & ~(LabFaultPage - 1u), LabFaultPage, hit);
+	if (m_hit) {
+		LabNote(fmt::format(
+		    "C fault {} 0x{:x} enter, page holds pending buf 0x{:x} submitted at {:.3f}",
+		    m_write ? "w" : "r", vaddr, hit.start, static_cast<double>(hit.submit_us) / 1000.0));
+	}
+}
+
+LabFaultScope::~LabFaultScope() {
+	const auto waited = LabNowUs() - m_begin_us;
+	if (m_hit || waited >= LabSlowFaultUs) {
+		LabNote(fmt::format("C fault {} 0x{:x} done after {:.3f} ms, entered at {:.3f}",
+		                    m_write ? "w" : "r", m_vaddr, static_cast<double>(waited) / 1000.0,
+		                    static_cast<double>(m_begin_us) / 1000.0));
+	}
+}
 
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	LibKernel::Memory::g_lab_backing_write_hook = LabBackingWrite;
 	m_gfx_cp = std::make_unique<CommandProcessor>(renderer, 0);
 	m_thread = std::jthread(ThreadRun, this);
 }
@@ -334,9 +419,9 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
 		static thread_local std::string lab_last_wait;
 		auto lab_wait = fmt::format("W {} addr 0x{:x} val 0x{:x} ref 0x{:x} mask 0x{:x} func {}",
-		                            IsAsyncComputeQueue() ? "c" : "g", reinterpret_cast<uint64_t>(addr),
-		                            static_cast<uint64_t>(*addr), static_cast<uint64_t>(ref),
-		                            static_cast<uint64_t>(mask), func);
+		                            IsAsyncComputeQueue() ? "c" : "g",
+		                            reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(*addr),
+		                            static_cast<uint64_t>(ref), static_cast<uint64_t>(mask), func);
 		if (lab_wait != lab_last_wait) {
 			lab_last_wait = lab_wait;
 			LabNote(std::move(lab_wait));
@@ -382,6 +467,8 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	LabGuestWrite(dst, write_one_address ? sizeof(uint32_t) : uint64_t {dw_num} * sizeof(uint32_t),
+	              "cp write_data");
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
@@ -451,6 +538,9 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	if (!decode_gds(dst_sel, dst_gds)) {
 		EXIT("unsupported dmaData destination selector 0x%02" PRIx8 "\n", dst_sel);
 	}
+	if (!dst_gds) {
+		LabGuestWrite(dst_address_or_offset, num_bytes, "cp dma");
+	}
 	auto& buffer_cache = m_renderer.GetBufferCache();
 	if (src_sel == 2) {
 		buffer_cache.FillBuffer(
@@ -478,6 +568,7 @@ void GuestGpu::Enqueue(Submission submission) {
 			what = fmt::format("S q{} buf 0x{:x} dw {}", submission.queue_id,
 			                   reinterpret_cast<uint64_t>(submission.commands.data()),
 			                   submission.commands.size());
+			LabPendingAdd(submission.commands, submission.lab_submit_us);
 		} else if (submission.type == SubmissionType::FlipPreparation) {
 			what = fmt::format("F flip {}", submission.flip_request_id);
 		}
@@ -607,17 +698,21 @@ void GuestGpu::LabScanLocked(const char* where) {
 			    pending.lab_copy.empty()) {
 				continue;
 			}
-			const auto count = std::min<size_t>(
-			    {pending.lab_copy.size(), pending.commands.size(), size_t {64}});
+			const auto count =
+			    std::min<size_t>({pending.lab_copy.size(), pending.commands.size(), size_t {64}});
 			for (size_t i = 0; i < count; i++) {
 				if (pending.lab_copy[i] != pending.commands[i]) {
 					pending.lab_reported = true;
+					const auto words     = std::min<size_t>(count, 8);
 					LabNote(fmt::format(
-					    "CHANGED q{} buf 0x{:x} dw {} at 0x{:x}: 0x{:08x} -> 0x{:08x}, submitted at {:.3f}, "
-					    "seen at {}",
+					    "CHANGED q{} buf 0x{:x} dw {} at 0x{:x}: 0x{:08x} -> 0x{:08x}, submitted "
+					    "at {:.3f}, "
+					    "seen at {}; dw0-7 at submit {} now {}",
 					    pending.queue_id, reinterpret_cast<uint64_t>(pending.commands.data()),
 					    pending.commands.size(), i, pending.lab_copy[i], pending.commands[i],
-					    static_cast<double>(pending.lab_submit_us) / 1000.0, where));
+					    static_cast<double>(pending.lab_submit_us) / 1000.0, where,
+					    LabWords(pending.lab_copy.data(), words),
+					    LabWords(pending.commands.data(), words)));
 					LabDump(fmt::format("change seen at {}", where));
 					break;
 				}
@@ -661,8 +756,9 @@ bool GuestGpu::Process(Submission& submission) {
 							    now.size(), i, copy[i], now[i], copy[0], now[0]));
 						}
 						submission.lab_reported = true;
-						LabNote(fmt::format("CHANGED q{} buf 0x{:x} at 0x{:x}, seen at first process",
-						                    submission.queue_id, reinterpret_cast<uint64_t>(now.data()), i));
+						LabNote(fmt::format(
+						    "CHANGED q{} buf 0x{:x} at 0x{:x}, seen at first process",
+						    submission.queue_id, reinterpret_cast<uint64_t>(now.data()), i));
 						LabDump("first process");
 						break;
 					}
@@ -672,6 +768,9 @@ bool GuestGpu::Process(Submission& submission) {
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
 			if (submission.execution.MadeProgress()) {
 				cp.BufferFlush();
+			}
+			if (complete) {
+				LabPendingRemove(submission.commands);
 			}
 			if (complete || lab_first) {
 				LabNote(fmt::format("x q{} buf 0x{:x} {}", submission.queue_id,
@@ -831,8 +930,14 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			m_renderer.GetBufferCache().EndDrawWindow();
 		}
+		const auto lab_packet_us = LabNowUs();
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+		if (const auto lab_us = LabNowUs() - lab_packet_us; lab_us >= LabSlowPacketUs) {
+			LabNote(fmt::format("slow packet op 0x{:02x} buf 0x{:x} off 0x{:x} took {:.3f} ms",
+			                    opcode, reinterpret_cast<uint64_t>(packet - cursor.offset_dw),
+			                    cursor.offset_dw, static_cast<double>(lab_us) / 1000.0));
+		}
 		if (packet_dw > remaining_dw) {
 			lab_report("packet longer than its buffer", packet - cursor.offset_dw, cursor.offset_dw,
 			           packet_header, total_dw);
@@ -1146,8 +1251,9 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	if (data_sel == 0 && !interrupt) {
 		return;
 	}
-	LabNote(fmt::format("L {} addr 0x{:x} sel {} int {} data 0x{:x}", IsAsyncComputeQueue() ? "c" : "g",
-	                    reinterpret_cast<uint64_t>(address), data_sel, interrupt_selector, data));
+	LabNote(fmt::format("L {} addr 0x{:x} sel {} int {} data 0x{:x}",
+	                    IsAsyncComputeQueue() ? "c" : "g", reinterpret_cast<uint64_t>(address),
+	                    data_sel, interrupt_selector, data));
 
 	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
 	m_renderer.GetOcclusionQueries().Publish();
@@ -1158,6 +1264,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	const auto write_label = [this, address](const void* value, uint64_t size) {
 		const auto vaddr   = reinterpret_cast<uint64_t>(address);
 		auto&      buffers = m_renderer.GetBufferCache();
+		LabGuestWrite(vaddr, size, "cp label");
 		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
 		    buffers.HasGpuDirtyBytes(vaddr, size) ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {

@@ -62,7 +62,7 @@ private:
 		bool                      blocked         = false;
 		uint64_t                  flip_request_id = 0;
 		std::vector<uint32_t>     lab_copy;
-		bool                      lab_checked = false;
+		bool                      lab_checked   = false;
 		bool                      lab_reported  = false;
 		uint64_t                  lab_submit_us = 0;
 	};
@@ -97,6 +97,22 @@ private:
 	std::jthread    m_thread;
 
 	friend class CommandProcessor;
+};
+
+void LabGuestWrite(uint64_t vaddr, uint64_t size, const char* who);
+
+class LabFaultScope final {
+public:
+	LabFaultScope(uint64_t vaddr, bool write);
+	~LabFaultScope();
+	LabFaultScope(const LabFaultScope&)            = delete;
+	LabFaultScope& operator=(const LabFaultScope&) = delete;
+
+private:
+	uint64_t m_vaddr    = 0;
+	uint64_t m_begin_us = 0;
+	bool     m_write    = false;
+	bool     m_hit      = false;
 };
 } // namespace Libs::Graphics
 
