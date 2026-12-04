@@ -104,19 +104,31 @@ void LabDump(const std::string& why) {
 constexpr uint64_t LabSlowPacketUs = 100000;
 constexpr uint64_t LabSlowFaultUs  = 20000;
 constexpr uint64_t LabFaultPage    = 0x4000;
+constexpr uint32_t LabHeadWords    = 64;
 
 struct LabPending {
-	uint64_t start     = 0;
-	uint64_t end       = 0;
-	uint64_t submit_us = 0;
+	uint64_t                           start      = 0;
+	uint64_t                           end        = 0;
+	uint64_t                           submit_us  = 0;
+	uint32_t                           queue_id   = 0;
+	uint32_t                           head_count = 0;
+	std::array<uint32_t, LabHeadWords> head {};
+	bool                               reported = false;
 };
 std::mutex              g_lab_pending_mutex;
 std::vector<LabPending> g_lab_pending;
 
-void LabPendingAdd(std::span<const uint32_t> commands, uint64_t submit_us) {
-	const auto      start = reinterpret_cast<uint64_t>(commands.data());
+void LabPendingAdd(uint32_t queue_id, std::span<const uint32_t> commands,
+                   const std::vector<uint32_t>& copy, uint64_t submit_us) {
+	LabPending entry;
+	entry.start      = reinterpret_cast<uint64_t>(commands.data());
+	entry.end        = entry.start + commands.size_bytes();
+	entry.submit_us  = submit_us;
+	entry.queue_id   = queue_id;
+	entry.head_count = static_cast<uint32_t>(std::min<size_t>(copy.size(), LabHeadWords));
+	std::copy_n(copy.begin(), entry.head_count, entry.head.begin());
 	std::lock_guard lock(g_lab_pending_mutex);
-	g_lab_pending.push_back({start, start + commands.size_bytes(), submit_us});
+	g_lab_pending.push_back(entry);
 }
 
 void LabPendingRemove(std::span<const uint32_t> commands) {
@@ -150,6 +162,48 @@ std::string LabWords(const uint32_t* words, size_t count) {
 		out += fmt::format("{}{:08x}", i == 0 ? "" : " ", words[i]);
 	}
 	return out;
+}
+
+void LabScan(const char* where) {
+	std::vector<LabPending> pending;
+	{
+		std::lock_guard lock(g_lab_pending_mutex);
+		for (const auto& entry: g_lab_pending) {
+			if (!entry.reported && entry.head_count != 0) {
+				pending.push_back(entry);
+			}
+		}
+	}
+	for (const auto& entry: pending) {
+		std::array<uint32_t, LabHeadWords> now {};
+		if (!LibKernel::Memory::TryReadBacking(entry.start, now.data(),
+		                                       uint64_t {entry.head_count} * sizeof(uint32_t))) {
+			continue;
+		}
+		for (uint32_t i = 0; i < entry.head_count; i++) {
+			if (entry.head[i] == now[i]) {
+				continue;
+			}
+			{
+				std::lock_guard lock(g_lab_pending_mutex);
+				for (auto& stored: g_lab_pending) {
+					if (stored.start == entry.start && stored.submit_us == entry.submit_us) {
+						stored.reported = true;
+					}
+				}
+			}
+			const auto words = std::min<uint32_t>(entry.head_count, 8);
+			LabNote(fmt::format("CHANGED q{} buf 0x{:x} dw {} at 0x{:x}: 0x{:08x} -> 0x{:08x}, "
+			                    "submitted at {:.3f}, "
+			                    "seen at {}; dw0-7 at submit {} now {}",
+			                    entry.queue_id, entry.start,
+			                    (entry.end - entry.start) / sizeof(uint32_t), i, entry.head[i],
+			                    now[i], static_cast<double>(entry.submit_us) / 1000.0, where,
+			                    LabWords(entry.head.data(), words), LabWords(now.data(), words)));
+			LabDump(fmt::format("change seen at {}", where));
+			break;
+		}
+	}
 }
 } // namespace
 
@@ -560,6 +614,7 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 }
 
 void GuestGpu::Enqueue(Submission submission) {
+	LabScan("submit");
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	{
@@ -568,12 +623,12 @@ void GuestGpu::Enqueue(Submission submission) {
 			what = fmt::format("S q{} buf 0x{:x} dw {}", submission.queue_id,
 			                   reinterpret_cast<uint64_t>(submission.commands.data()),
 			                   submission.commands.size());
-			LabPendingAdd(submission.commands, submission.lab_submit_us);
+			LabPendingAdd(submission.queue_id, submission.commands, submission.lab_copy,
+			              submission.lab_submit_us);
 		} else if (submission.type == SubmissionType::FlipPreparation) {
 			what = fmt::format("F flip {}", submission.flip_request_id);
 		}
 		LabNote(fmt::format("{} pend q0={} all={}", what, m_queues[0].size(), m_submission_count));
-		LabScanLocked("submit");
 	}
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
@@ -691,36 +746,6 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 }
 
-void GuestGpu::LabScanLocked(const char* where) {
-	for (auto& queue: m_queues) {
-		for (auto& pending: queue) {
-			if (pending.type != SubmissionType::Commands || pending.lab_reported ||
-			    pending.lab_copy.empty()) {
-				continue;
-			}
-			const auto count =
-			    std::min<size_t>({pending.lab_copy.size(), pending.commands.size(), size_t {64}});
-			for (size_t i = 0; i < count; i++) {
-				if (pending.lab_copy[i] != pending.commands[i]) {
-					pending.lab_reported = true;
-					const auto words     = std::min<size_t>(count, 8);
-					LabNote(fmt::format(
-					    "CHANGED q{} buf 0x{:x} dw {} at 0x{:x}: 0x{:08x} -> 0x{:08x}, submitted "
-					    "at {:.3f}, "
-					    "seen at {}; dw0-7 at submit {} now {}",
-					    pending.queue_id, reinterpret_cast<uint64_t>(pending.commands.data()),
-					    pending.commands.size(), i, pending.lab_copy[i], pending.commands[i],
-					    static_cast<double>(pending.lab_submit_us) / 1000.0, where,
-					    LabWords(pending.lab_copy.data(), words),
-					    LabWords(pending.commands.data(), words)));
-					LabDump(fmt::format("change seen at {}", where));
-					break;
-				}
-			}
-		}
-	}
-}
-
 bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);
 
@@ -736,10 +761,7 @@ bool GuestGpu::Process(Submission& submission) {
 				                    submission.commands.size()));
 			}
 			lab_first = !submission.lab_checked;
-			{
-				Common::LockGuard lock(m_queue_mutex);
-				LabScanLocked("process");
-			}
+			LabScan("process");
 			if (!submission.lab_checked) {
 				submission.lab_checked = true;
 				static std::atomic<uint32_t> lab_reports {0};
