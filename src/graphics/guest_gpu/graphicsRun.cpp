@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/shader/shader.h"
@@ -35,10 +36,14 @@
 
 namespace Libs::Graphics {
 
+thread_local std::array<uint64_t, 5> g_lab_draw_us {};
+
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
 static thread_local std::vector<uint64_t>* g_lab_op_us    = nullptr;
 static thread_local std::vector<uint32_t>* g_lab_op_count = nullptr;
+static thread_local const std::vector<uint64_t>* g_lab_counters = nullptr;
+static thread_local const std::array<uint64_t, 5>* g_lab_draw_start = nullptr;
 static thread_local uint64_t              g_lab_busy_start = 0;
 static thread_local uint64_t              g_lab_busy_next  = 0;
 static std::atomic<uint64_t>              g_lab_cur_buf {0};
@@ -135,6 +140,69 @@ std::string LabOpSummary(const std::vector<uint64_t>& us, const std::vector<uint
 		                   static_cast<double>(us[ops[i]]) / 1000.0);
 	}
 	return out;
+}
+std::vector<uint64_t> LabCounters() {
+	std::vector<uint64_t> out(static_cast<size_t>(Common::DebugCounters::Counter::Count));
+	for (size_t i = 0; i < out.size(); i++) {
+		out[i] = Common::DebugCounters::Get(static_cast<Common::DebugCounters::Counter>(i));
+	}
+	return out;
+}
+
+std::string LabCounterDelta(const std::vector<uint64_t>& start) {
+	using C = Common::DebugCounters::Counter;
+	struct Field {
+		C           counter;
+		const char* name;
+		double      scale;
+	};
+	static constexpr Field fields[] = {
+	    {C::Draws, "draws", 1.0},
+	    {C::QueueSubmits, "submits", 1.0},
+	    {C::GpuWaits, "gpu waits", 1.0},
+	    {C::GpuWaitNs, "gpu wait ms", 1e6},
+	    {C::ShadersCompiled, "shaders", 1.0},
+	    {C::ShaderCompileNs, "shader ms", 1e6},
+	    {C::PipelinesCreated, "pipelines", 1.0},
+	    {C::PipelineCreateNs, "pipeline ms", 1e6},
+	    {C::TextureUploadBytes, "tex up KiB", 1024.0},
+	    {C::TextureDownloadBytes, "tex down KiB", 1024.0},
+	    {C::TextureEvictions, "tex evict", 1.0},
+	    {C::ColorMetadataReadbacks, "meta readbacks", 1.0},
+	    {C::ColorMetadataReadbackNs, "meta ms", 1e6},
+	    {C::BufferUploadBytes, "buf up KiB", 1024.0},
+	    {C::BufferDownloadBytes, "buf down KiB", 1024.0},
+	    {C::BufferEvictions, "buf evict", 1.0},
+	};
+	if (start.empty() || !Common::DebugCounters::Enabled()) {
+		return "counters off";
+	}
+	std::string out;
+	for (const auto& field: fields) {
+		const auto delta =
+		    Common::DebugCounters::Get(field.counter) - start[static_cast<size_t>(field.counter)];
+		if (delta != 0) {
+			out += fmt::format("{}{} {:.1f}", out.empty() ? "" : ", ", field.name,
+			                   static_cast<double>(delta) / field.scale);
+		}
+	}
+	return out.empty() ? "no counter moved" : out;
+}
+
+std::string LabDrawDelta(const std::array<uint64_t, 5>& start) {
+	static constexpr const char* names[] = {"pop", "lock", "meta", "prepare", "execute"};
+	std::string out = "draw";
+	for (size_t i = 0; i < start.size(); i++) {
+		out += fmt::format(" {} {:.1f}", names[i], static_cast<double>(g_lab_draw_us[i] - start[i]) / 1000.0);
+	}
+	return out + " ms";
+}
+
+void LabEnableCounters() {
+	static std::atomic<bool> done {false};
+	if (!done.exchange(true) && !PerformanceOverlayEnabled()) {
+		TogglePerformanceOverlay();
+	}
 }
 constexpr uint64_t LabSlowFaultUs  = 20000;
 constexpr uint64_t LabFaultPage    = 0x4000;
@@ -795,6 +863,9 @@ bool GuestGpu::Process(Submission& submission) {
 			if (!submission.lab_checked) {
 				submission.lab_op_us.assign(LabOpCount, 0);
 				submission.lab_op_count.assign(LabOpCount, 0);
+				LabEnableCounters();
+				submission.lab_counters = LabCounters();
+				submission.lab_draw_start = g_lab_draw_us;
 				submission.lab_start_us = LabNowUs();
 				LabNote(fmt::format("X q{} buf 0x{:x} dw {}", submission.queue_id,
 				                    reinterpret_cast<uint64_t>(submission.commands.data()),
@@ -828,12 +899,16 @@ bool GuestGpu::Process(Submission& submission) {
 			}
 			g_lab_op_us      = &submission.lab_op_us;
 			g_lab_op_count   = &submission.lab_op_count;
+			g_lab_counters   = &submission.lab_counters;
+			g_lab_draw_start = &submission.lab_draw_start;
 			g_lab_busy_start = submission.lab_start_us;
 			g_lab_busy_next  = LabSlowBufferUs * (1u + (LabNowUs() - submission.lab_start_us) / LabSlowBufferUs);
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
 			g_lab_op_us    = nullptr;
 			g_lab_op_count = nullptr;
+			g_lab_counters = nullptr;
+			g_lab_draw_start = nullptr;
 			if (submission.execution.MadeProgress()) {
 				const auto lab_flush = LabNowUs();
 				cp.BufferFlush();
@@ -850,11 +925,13 @@ bool GuestGpu::Process(Submission& submission) {
 			if (complete && !submission.lab_op_us.empty()) {
 				if (const auto lab_took = LabNowUs() - submission.lab_start_us;
 				    lab_took >= LabSlowBufferUs) {
-					LabNote(fmt::format("slow buf 0x{:x} took {:.3f} ms, flush {:.3f} ms: {}",
+					LabNote(fmt::format("slow buf 0x{:x} took {:.3f} ms, flush {:.3f} ms: {} | {} | {}",
 					                    reinterpret_cast<uint64_t>(submission.commands.data()),
 					                    static_cast<double>(lab_took) / 1000.0,
 					                    static_cast<double>(submission.lab_flush_us) / 1000.0,
-					                    LabOpSummary(submission.lab_op_us, submission.lab_op_count)));
+					                    LabOpSummary(submission.lab_op_us, submission.lab_op_count),
+					                    LabCounterDelta(submission.lab_counters),
+					                    LabDrawDelta(submission.lab_draw_start)));
 				}
 			}
 			break;
@@ -1023,10 +1100,14 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			(*g_lab_op_us)[opcode] += lab_us;
 			(*g_lab_op_count)[opcode]++;
 			if (const auto lab_busy = LabNowUs() - g_lab_busy_start; lab_busy >= g_lab_busy_next) {
-				LabNote(fmt::format("busy buf 0x{:x} for {:.3f} ms: {}",
+				LabNote(fmt::format("busy buf 0x{:x} for {:.3f} ms: {} | {} | {}",
 				                    reinterpret_cast<uint64_t>(packet - cursor.offset_dw),
 				                    static_cast<double>(lab_busy) / 1000.0,
-				                    LabOpSummary(*g_lab_op_us, *g_lab_op_count)));
+				                    LabOpSummary(*g_lab_op_us, *g_lab_op_count),
+				                    g_lab_counters != nullptr ? LabCounterDelta(*g_lab_counters)
+				                                              : std::string("counters n/a"),
+				                    g_lab_draw_start != nullptr ? LabDrawDelta(*g_lab_draw_start)
+				                                                : std::string("draw n/a")));
 				g_lab_busy_next = LabSlowBufferUs * (1u + lab_busy / LabSlowBufferUs);
 			}
 		}

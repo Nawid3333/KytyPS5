@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -1358,22 +1359,45 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	return emit.has_value();
 }
 
+namespace {
+uint64_t LabDrawNowUs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+struct LabDrawPhase {
+	size_t   phase;
+	uint64_t start = LabDrawNowUs();
+	~LabDrawPhase() { g_lab_draw_us[phase] += LabDrawNowUs() - start; }
+};
+} // namespace
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
-	m_context.GetCommandScheduler().PopPendingOperations();
+	{
+		LabDrawPhase lab_pop {0};
+		m_context.GetCommandScheduler().PopPendingOperations();
+	}
 	auto& ucfg   = buffer.GetUserConfig();
 	auto& sh_ctx = buffer.GetShaders();
 
+	const auto        lab_lock = LabDrawNowUs();
 	Common::LockGuard lock(m_context.GetMutex());
+	g_lab_draw_us[1] += LabDrawNowUs() - lab_lock;
 	if (args.indirect.address == 0 && (args.vertex_count == 0 || args.instance_count == 0)) {
 		return true;
 	}
 
-	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
-	    ResolveColorTargets(buffer)) {
+	bool lab_meta = false;
+	{
+		LabDrawPhase lab_meta_phase {2};
+		lab_meta = ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
+		           ResolveColorTargets(buffer);
+	}
+	if (lab_meta) {
 		ResetBindings();
 		return true;
 	}
@@ -1407,7 +1431,12 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 		ResetBindings();
 		return true;
 	}
-	if (!PrepareDrawRenderState(buffer, draw, state)) {
+	bool lab_prepared = false;
+	{
+		LabDrawPhase lab_prepare {3};
+		lab_prepared = PrepareDrawRenderState(buffer, draw, state);
+	}
+	if (!lab_prepared) {
 		ResetBindings();
 		return true;
 	}
@@ -1431,6 +1460,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	                                  static_cast<int32_t>(args.first_vertex), args.first_instance,
 	                                  args.indirect);
 	if (emit) {
+		LabDrawPhase lab_execute {4};
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});
 	}
 	ResetBindings();

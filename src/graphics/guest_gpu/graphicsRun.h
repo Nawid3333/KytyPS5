@@ -20,6 +20,8 @@
 
 namespace Libs::Graphics {
 
+extern thread_local std::array<uint64_t, 5> g_lab_draw_us;
+
 class RenderContext;
 
 class GuestGpu final {
@@ -69,6 +71,8 @@ private:
 		std::vector<uint32_t>     lab_op_count;
 		uint64_t                  lab_start_us = 0;
 		uint64_t                  lab_flush_us = 0;
+		std::vector<uint64_t>     lab_counters;
+		std::array<uint64_t, 5>   lab_draw_start {};
 	};
 
 	void              Enqueue(Submission submission);
