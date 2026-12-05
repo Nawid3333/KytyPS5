@@ -36,14 +36,14 @@
 
 namespace Libs::Graphics {
 
-thread_local std::array<uint64_t, 5> g_lab_draw_us {};
+thread_local std::array<uint64_t, 7> g_lab_draw_us {};
 
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
 static thread_local std::vector<uint64_t>* g_lab_op_us    = nullptr;
 static thread_local std::vector<uint32_t>* g_lab_op_count = nullptr;
 static thread_local const std::vector<uint64_t>* g_lab_counters = nullptr;
-static thread_local const std::array<uint64_t, 5>* g_lab_draw_start = nullptr;
+static thread_local const std::array<uint64_t, 7>* g_lab_draw_start = nullptr;
 static thread_local uint64_t              g_lab_busy_start = 0;
 static thread_local uint64_t              g_lab_busy_next  = 0;
 static std::atomic<uint64_t>              g_lab_cur_buf {0};
@@ -189,8 +189,8 @@ std::string LabCounterDelta(const std::vector<uint64_t>& start) {
 	return out.empty() ? "no counter moved" : out;
 }
 
-std::string LabDrawDelta(const std::array<uint64_t, 5>& start) {
-	static constexpr const char* names[] = {"pop", "lock", "meta", "prepare", "execute"};
+std::string LabDrawDelta(const std::array<uint64_t, 7>& start) {
+	static constexpr const char* names[] = {"pop", "lock", "meta", "prepare", "emit", "execute", "all"};
 	std::string out = "draw";
 	for (size_t i = 0; i < start.size(); i++) {
 		out += fmt::format(" {} {:.1f}", names[i], static_cast<double>(g_lab_draw_us[i] - start[i]) / 1000.0);

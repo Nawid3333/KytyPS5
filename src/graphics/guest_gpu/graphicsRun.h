@@ -20,7 +20,7 @@
 
 namespace Libs::Graphics {
 
-extern thread_local std::array<uint64_t, 5> g_lab_draw_us;
+extern thread_local std::array<uint64_t, 7> g_lab_draw_us;
 
 class RenderContext;
 
@@ -72,7 +72,7 @@ private:
 		uint64_t                  lab_start_us = 0;
 		uint64_t                  lab_flush_us = 0;
 		std::vector<uint64_t>     lab_counters;
-		std::array<uint64_t, 5>   lab_draw_start {};
+		std::array<uint64_t, 7>   lab_draw_start {};
 	};
 
 	void              Enqueue(Submission submission);

@@ -1375,6 +1375,7 @@ struct LabDrawPhase {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();
+	LabDrawPhase lab_all {6};
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
 	{
@@ -1456,11 +1457,14 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	}
 
 	LogDrawStateIfNeeded(buffer, draw, state, m_targets, 0, nullptr);
-	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
-	                                  static_cast<int32_t>(args.first_vertex), args.first_instance,
-	                                  args.indirect);
+	std::optional<DrawEmitInfo> emit;
+	{
+		LabDrawPhase lab_emit {4};
+		emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
+		                       static_cast<int32_t>(args.first_vertex), args.first_instance, args.indirect);
+	}
 	if (emit) {
-		LabDrawPhase lab_execute {4};
+		LabDrawPhase lab_execute {5};
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});
 	}
 	ResetBindings();
