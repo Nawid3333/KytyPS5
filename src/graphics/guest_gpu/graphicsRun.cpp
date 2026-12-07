@@ -32,6 +32,7 @@
 #include <semaphore>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -308,6 +309,69 @@ void LabScan(const char* where) {
 	}
 }
 } // namespace
+
+namespace {
+struct LabUploadStat {
+	uint64_t count   = 0;
+	uint64_t bytes   = 0;
+	uint32_t reasons = 0;
+	uint32_t format  = 0;
+	uint32_t width   = 0;
+	uint32_t height  = 0;
+	uint32_t levels  = 0;
+	uint32_t layers  = 0;
+	uint32_t binding = 0;
+	bool     target  = false;
+};
+std::mutex                                  g_lab_upload_mutex;
+std::unordered_map<uint64_t, LabUploadStat> g_lab_uploads;
+
+void LabUploadReset() {
+	std::scoped_lock lock(g_lab_upload_mutex);
+	g_lab_uploads.clear();
+}
+
+std::string LabUploadTop() {
+	static constexpr const char* bindings[] = {"tex", "storage", "rt", "depth", "videoout"};
+	std::vector<std::pair<uint64_t, LabUploadStat>> all;
+	{
+		std::scoped_lock lock(g_lab_upload_mutex);
+		all.assign(g_lab_uploads.begin(), g_lab_uploads.end());
+	}
+	if (all.empty()) {
+		return "uploads none";
+	}
+	const size_t shown = std::min<size_t>(all.size(), 4);
+	std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(shown), all.end(),
+	                  [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+	std::string out = fmt::format("uploads {} images", all.size());
+	for (size_t i = 0; i < shown; i++) {
+		const auto& [address, s] = all[i];
+		out += fmt::format("; img 0x{:x} fmt {} {}x{} mips {} layers {} {}{} reasons {}{}{} {}x {:.1f} KiB",
+		                   address, s.format, s.width, s.height, s.levels, s.layers,
+		                   s.binding < 5 ? bindings[s.binding] : "?", s.target ? "+target" : "",
+		                   (s.reasons & 1u) != 0 ? "B" : "", (s.reasons & 2u) != 0 ? "C" : "",
+		                   (s.reasons & 4u) != 0 ? "M" : "", s.count, static_cast<double>(s.bytes) / 1024.0);
+	}
+	return out;
+}
+} // namespace
+
+void LabTextureUpload(uint64_t address, uint64_t bytes, uint32_t reasons, uint32_t format, uint32_t width,
+                      uint32_t height, uint32_t levels, uint32_t layers, uint32_t binding, bool target) {
+	std::scoped_lock lock(g_lab_upload_mutex);
+	auto&            s = g_lab_uploads[address];
+	s.count++;
+	s.bytes += bytes;
+	s.reasons |= reasons;
+	s.format  = format;
+	s.width   = width;
+	s.height  = height;
+	s.levels  = levels;
+	s.layers  = layers;
+	s.binding = binding;
+	s.target  = s.target || target;
+}
 
 void LabGuestWrite(uint64_t vaddr, uint64_t size, const char* who) {
 	LabPending hit;
@@ -865,6 +929,7 @@ bool GuestGpu::Process(Submission& submission) {
 				submission.lab_op_count.assign(LabOpCount, 0);
 				LabEnableCounters();
 				submission.lab_counters = LabCounters();
+				LabUploadReset();
 				submission.lab_draw_start = g_lab_draw_us;
 				submission.lab_start_us = LabNowUs();
 				LabNote(fmt::format("X q{} buf 0x{:x} dw {}", submission.queue_id,
@@ -925,13 +990,13 @@ bool GuestGpu::Process(Submission& submission) {
 			if (complete && !submission.lab_op_us.empty()) {
 				if (const auto lab_took = LabNowUs() - submission.lab_start_us;
 				    lab_took >= LabSlowBufferUs) {
-					LabNote(fmt::format("slow buf 0x{:x} took {:.3f} ms, flush {:.3f} ms: {} | {} | {}",
+					LabNote(fmt::format("slow buf 0x{:x} took {:.3f} ms, flush {:.3f} ms: {} | {} | {} | {}",
 					                    reinterpret_cast<uint64_t>(submission.commands.data()),
 					                    static_cast<double>(lab_took) / 1000.0,
 					                    static_cast<double>(submission.lab_flush_us) / 1000.0,
 					                    LabOpSummary(submission.lab_op_us, submission.lab_op_count),
 					                    LabCounterDelta(submission.lab_counters),
-					                    LabDrawDelta(submission.lab_draw_start)));
+					                    LabDrawDelta(submission.lab_draw_start), LabUploadTop()));
 				}
 			}
 			break;
@@ -1100,14 +1165,15 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			(*g_lab_op_us)[opcode] += lab_us;
 			(*g_lab_op_count)[opcode]++;
 			if (const auto lab_busy = LabNowUs() - g_lab_busy_start; lab_busy >= g_lab_busy_next) {
-				LabNote(fmt::format("busy buf 0x{:x} for {:.3f} ms: {} | {} | {}",
+				LabNote(fmt::format("busy buf 0x{:x} for {:.3f} ms: {} | {} | {} | {}",
 				                    reinterpret_cast<uint64_t>(packet - cursor.offset_dw),
 				                    static_cast<double>(lab_busy) / 1000.0,
 				                    LabOpSummary(*g_lab_op_us, *g_lab_op_count),
 				                    g_lab_counters != nullptr ? LabCounterDelta(*g_lab_counters)
 				                                              : std::string("counters n/a"),
 				                    g_lab_draw_start != nullptr ? LabDrawDelta(*g_lab_draw_start)
-				                                                : std::string("draw n/a")));
+				                                                : std::string("draw n/a"),
+				                    LabUploadTop()));
 				g_lab_busy_next = LabSlowBufferUs * (1u + lab_busy / LabSlowBufferUs);
 			}
 		}

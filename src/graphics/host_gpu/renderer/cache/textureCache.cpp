@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/gpu_format.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -1033,6 +1034,13 @@ void TextureCache::InitializeImage(ImageId id) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
+		LabTextureUpload(image.info.data.address, image.info.data.size,
+		                 (image.IsBufferModified() ? 1u : 0u) | (image.IsDefinitelyCpuDirty() ? 2u : 0u) |
+		                     (image.IsMaybeCpuDirty() ? 4u : 0u),
+		                 static_cast<uint32_t>(image.info.guest_format), image.info.extent.width,
+		                 image.info.extent.height, image.info.resources.levels, image.info.resources.layers,
+		                 static_cast<uint32_t>(image.depth_id ? BindingType::DepthTarget : UploadBinding(image)),
+		                 image.binding.is_target);
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
