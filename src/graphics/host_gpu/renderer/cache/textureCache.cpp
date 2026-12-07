@@ -150,6 +150,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 		m_critical_gc_memory = static_cast<uint64_t>(
 		    std::max<int64_t>(std::min(budget - 2 * threshold / 10, budget - GiB / 2), 3 * GiB));
 		m_trigger_gc_memory = static_cast<uint64_t>(std::max<int64_t>((budget - threshold) / 2, 0));
+		m_retired_budget    = static_cast<uint64_t>(budget / 8);
 	}
 }
 
@@ -286,7 +287,12 @@ void TextureCache::DeleteImage(ImageId id) {
 	}
 	UnregisterImage(id);
 	if (m_scheduler.Active()) {
-		m_scheduler.DeferOperation([this, id] { m_slot_images.erase(id); });
+		const auto size = image.AccountedSize();
+		m_retired_memory.fetch_add(size, std::memory_order_relaxed);
+		m_scheduler.DeferOperation([this, id, size] {
+			m_retired_memory.fetch_sub(size, std::memory_order_relaxed);
+			m_slot_images.erase(id);
+		});
 	} else {
 		m_slot_images.erase(id);
 	}

@@ -1287,6 +1287,10 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 
 // Submits the recorded work every N draws so the host GPU starts before a long buffer ends.
 void CommandProcessor::CountDraw() {
+	if (m_renderer.GetTextureCache().RetiredOverBudget()) {
+		GetScheduler().Finish();
+		m_draws = 0;
+	}
 	if (m_flush_draws == 0) {
 		return;
 	}
