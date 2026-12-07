@@ -1288,7 +1288,14 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 // Submits the recorded work every N draws so the host GPU starts before a long buffer ends.
 void CommandProcessor::CountDraw() {
 	if (m_renderer.GetTextureCache().RetiredOverBudget()) {
+		const auto retired = m_renderer.GetTextureCache().LabRetiredMemory();
+		const auto begin   = LabNowUs();
 		GetScheduler().Finish();
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[lab-2244] r9 released {} MiB of replaced images at {:.3f} ms, wait {:.3f} ms, {} MiB left\n",
+		    retired >> 20, static_cast<double>(begin) / 1000.0,
+		    static_cast<double>(LabNowUs() - begin) / 1000.0,
+		    m_renderer.GetTextureCache().LabRetiredMemory() >> 20));
 		m_draws = 0;
 	}
 	if (m_flush_draws == 0) {

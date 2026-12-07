@@ -95,6 +95,9 @@ public:
 	// The tick of the latest write-back pending over the range's pages, or 0 when none is.
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
 	void RunGarbageCollector();
+	[[nodiscard]] uint64_t LabRetiredMemory() const noexcept {
+		return m_retired_memory.load(std::memory_order_relaxed);
+	}
 	[[nodiscard]] bool RetiredOverBudget() const noexcept {
 		return m_retired_memory.load(std::memory_order_relaxed) >= m_retired_budget;
 	}
