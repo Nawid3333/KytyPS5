@@ -1077,7 +1077,7 @@ void TextureCache::InitializeImage(ImageId id, uint32_t first_layer) {
 		                 static_cast<uint32_t>(image.info.guest_format), image.info.extent.width,
 		                 image.info.extent.height, image.info.resources.levels, image.info.resources.layers,
 		                 static_cast<uint32_t>(image.depth_id ? BindingType::DepthTarget : UploadBinding(image)),
-		                 image.binding.is_target);
+		                 image.binding.is_target, static_cast<uint32_t>(image.info.tile_mode));
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(range->data.address, range->data.size);
 		if (source == nullptr) {

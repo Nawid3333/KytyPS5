@@ -321,6 +321,7 @@ struct LabUploadStat {
 	uint32_t levels  = 0;
 	uint32_t layers  = 0;
 	uint32_t binding = 0;
+	uint32_t tile    = 0;
 	bool     target  = false;
 };
 std::mutex                                  g_lab_upload_mutex;
@@ -347,8 +348,8 @@ std::string LabUploadTop() {
 	std::string out = fmt::format("uploads {} images", all.size());
 	for (size_t i = 0; i < shown; i++) {
 		const auto& [address, s] = all[i];
-		out += fmt::format("; img 0x{:x} fmt {} {}x{} mips {} layers {} {}{} reasons {}{}{} {}x {:.1f} KiB",
-		                   address, s.format, s.width, s.height, s.levels, s.layers,
+		out += fmt::format("; img 0x{:x} fmt {} tile {} {}x{} mips {} layers {} {}{} reasons {}{}{} {}x {:.1f} KiB",
+		                   address, s.format, s.tile, s.width, s.height, s.levels, s.layers,
 		                   s.binding < 5 ? bindings[s.binding] : "?", s.target ? "+target" : "",
 		                   (s.reasons & 1u) != 0 ? "B" : "", (s.reasons & 2u) != 0 ? "C" : "",
 		                   (s.reasons & 4u) != 0 ? "M" : "", s.count, static_cast<double>(s.bytes) / 1024.0);
@@ -358,7 +359,8 @@ std::string LabUploadTop() {
 } // namespace
 
 void LabTextureUpload(uint64_t address, uint64_t bytes, uint32_t reasons, uint32_t format, uint32_t width,
-                      uint32_t height, uint32_t levels, uint32_t layers, uint32_t binding, bool target) {
+                      uint32_t height, uint32_t levels, uint32_t layers, uint32_t binding, bool target,
+                      uint32_t tile) {
 	std::scoped_lock lock(g_lab_upload_mutex);
 	auto&            s = g_lab_uploads[address];
 	s.count++;
@@ -370,6 +372,7 @@ void LabTextureUpload(uint64_t address, uint64_t bytes, uint32_t reasons, uint32
 	s.levels  = levels;
 	s.layers  = layers;
 	s.binding = binding;
+	s.tile    = tile;
 	s.target  = s.target || target;
 }
 

@@ -108,7 +108,8 @@ private:
 
 void LabGuestWrite(uint64_t vaddr, uint64_t size, const char* who);
 void LabTextureUpload(uint64_t address, uint64_t bytes, uint32_t reasons, uint32_t format, uint32_t width,
-                      uint32_t height, uint32_t levels, uint32_t layers, uint32_t binding, bool target);
+                      uint32_t height, uint32_t levels, uint32_t layers, uint32_t binding, bool target,
+                      uint32_t tile);
 
 class LabFaultScope final {
 public:
