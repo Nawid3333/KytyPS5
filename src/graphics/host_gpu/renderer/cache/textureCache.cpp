@@ -2090,12 +2090,13 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 		mip.offset -= begin;
 		mip.size /= layers;
 	}
+	const auto layer                   = static_cast<uint32_t>(offset / stride);
 	const auto [buffer, source_offset] = m_buffer_cache.ObtainBuffer(source, size, false);
-	const auto texels = m_tiler.Detile(buffer->Handle(), source_offset, part);
+	const auto texels = m_tiler.Detile(buffer->Handle(), source_offset, part, layer);
 	auto       copies = part.BufferCopies(texels.offset);
 	for (auto& copy: copies) {
 		copy.imageSubresource.mipLevel += first;
-		copy.imageSubresource.baseArrayLayer = static_cast<uint32_t>(offset / stride);
+		copy.imageSubresource.baseArrayLayer = layer;
 	}
 	image.Upload(copies, texels.buffer, texels.offset, texels.size);
 	return true;
