@@ -1078,6 +1078,11 @@ void TextureCache::InitializeImage(ImageId id, uint32_t first_layer) {
 		                 image.info.extent.height, image.info.resources.levels, image.info.resources.layers,
 		                 static_cast<uint32_t>(image.depth_id ? BindingType::DepthTarget : UploadBinding(image)),
 		                 image.binding.is_target, static_cast<uint32_t>(image.info.tile_mode));
+		if (first_layer != 0) {
+			LabPartialUpload(image.info.data.address, static_cast<uint32_t>(image.info.guest_format),
+			                 static_cast<uint32_t>(image.info.tile_mode), first_layer,
+			                 image.info.resources.layers);
+		}
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(range->data.address, range->data.size);
 		if (source == nullptr) {

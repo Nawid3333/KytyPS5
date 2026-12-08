@@ -376,6 +376,20 @@ void LabTextureUpload(uint64_t address, uint64_t bytes, uint32_t reasons, uint32
 	s.target  = s.target || target;
 }
 
+void LabPartialUpload(uint64_t address, uint32_t format, uint32_t tile, uint32_t first_layer, uint32_t layers) {
+	static std::mutex                   mutex;
+	static std::unordered_map<uint64_t, bool> seen;
+	{
+		std::scoped_lock lock(mutex);
+		if (!seen.emplace(address, true).second) {
+			return;
+		}
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[lab-2244] r10 partial upload img 0x{:x} fmt {} tile {} layers {}..{}\n", address, format, tile,
+	    first_layer, layers));
+}
+
 void LabGuestWrite(uint64_t vaddr, uint64_t size, const char* who) {
 	LabPending hit;
 	if (size == 0 || !LabPendingHit(vaddr, size, hit)) {
