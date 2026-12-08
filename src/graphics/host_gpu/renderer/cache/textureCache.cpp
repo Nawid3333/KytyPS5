@@ -962,7 +962,12 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	if (source.binding.is_bound || source.binding.is_target) {
 		source.binding.needs_rebind = true;
 	}
-	InitializeImage(expanded_id, CopiedLayers(source, m_slot_images[expanded_id]));
+	if (const auto copied = CopiedLayers(source, m_slot_images[expanded_id]); copied != 0) {
+		const auto& expanded = m_slot_images[expanded_id].info;
+		LabPartialUpload(expanded.data.address, static_cast<uint32_t>(expanded.guest_format),
+		                 static_cast<uint32_t>(expanded.tile_mode), copied, expanded.resources.layers);
+	}
+	InitializeImage(expanded_id, 0);
 	if (const auto view = source.info.SubresourceOf(info); view.mip >= 0) {
 		CopyImageMip(expanded_id, source_id, static_cast<uint32_t>(view.mip),
 		             static_cast<uint32_t>(view.layer));

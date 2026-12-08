@@ -386,7 +386,7 @@ void LabPartialUpload(uint64_t address, uint32_t format, uint32_t tile, uint32_t
 		}
 	}
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "[lab-2244] r10 partial upload img 0x{:x} fmt {} tile {} layers {}..{}\n", address, format, tile,
+	    "[lab-2244] r11 full upload instead of partial img 0x{:x} fmt {} tile {} layers {}..{}\n", address, format, tile,
 	    first_layer, layers));
 }
 
