@@ -901,6 +901,28 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			            ? result_id
 			            : ImageId {}};
 		}
+		for (const ImageInfo* lab_info: {&requested, static_cast<const ImageInfo*>(&cached.info)}) {
+			std::string lab_line = fmt::sprintf(
+			    "[lab-2144] %s extent=%ux%ux%u pitch=%u bpb=%u guest_format=%u vk_format=%u "
+			    "levels=%u layers=%u tile=%u size=0x%" PRIx64 " slice_stride=0x%" PRIx64
+			    " first_tail=%u gpu_modified=%d cpu_dirty=%d binding=%u exact_format=%d mips:",
+			    lab_info == &requested ? "requested" : "cached", lab_info->extent.width,
+			    lab_info->extent.height, lab_info->extent.depth, lab_info->pitch,
+			    lab_info->bytes_per_block, static_cast<uint32_t>(lab_info->guest_format),
+			    static_cast<uint32_t>(lab_info->pixel_format), lab_info->resources.levels,
+			    lab_info->resources.layers, static_cast<uint32_t>(lab_info->tile_mode),
+			    lab_info->data.size, lab_info->tiled_slice_stride, lab_info->first_tail_level,
+			    cached.IsGpuModified() ? 1 : 0, cached.IsCpuDirty() ? 1 : 0,
+			    static_cast<uint32_t>(binding), exact_format ? 1 : 0);
+			for (uint32_t lab_level = 0; lab_level < lab_info->resources.levels && lab_level < 16u;
+			     ++lab_level) {
+				const auto& lab_mip = lab_info->mip_layout[lab_level];
+				lab_line += fmt::sprintf(" [%u off=0x%" PRIx64 " size=0x%" PRIx64 " %ux%u tail=%u,%u]",
+				                         lab_level, lab_mip.offset, lab_mip.size, lab_mip.pitch,
+				                         lab_mip.height, lab_mip.tail_x, lab_mip.tail_y);
+			}
+			Log::WriteToConsoleAndLog(lab_line + "\n");
+		}
 		EXIT("TextureCache: unresolvable equal-address image overlap, address=0x%016" PRIx64
 		     " requested=%ux%u "
 		     "cached=%ux%u requested_size=0x%016" PRIx64 " cached_size=0x%016" PRIx64
