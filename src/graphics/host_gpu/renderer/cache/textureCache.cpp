@@ -2099,6 +2099,16 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 		copy.imageSubresource.baseArrayLayer = layer;
 	}
 	image.Upload(copies, texels.buffer, texels.offset, texels.size);
+	static std::vector<std::pair<uint64_t, uint32_t>> lab_copy_seen;
+	if (lab_copy_seen.size() < 64u &&
+	    std::ranges::find(lab_copy_seen, std::pair {info.data.address, layer}) == lab_copy_seen.end()) {
+		lab_copy_seen.emplace_back(info.data.address, layer);
+		Log::WriteToConsoleAndLog(fmt::sprintf(
+		    "[lab-2244] r12 copy into layer %u img 0x%016" PRIx64 " fmt %u tile %u layers %u levels %u..%u "
+		    "size 0x%" PRIx64 "\n",
+		    layer, info.data.address, static_cast<uint32_t>(info.guest_format),
+		    static_cast<uint32_t>(info.tile_mode), layers, first, first + count - 1u, size));
+	}
 	return true;
 }
 
