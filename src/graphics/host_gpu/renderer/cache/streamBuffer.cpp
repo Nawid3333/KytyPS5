@@ -67,13 +67,12 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	EXIT_IF(graphics.allocator == nullptr || size == 0);
 
 	vk::BufferCreateInfo buffer_info {};
-	buffer_info.size        = size;
-	buffer_info.usage       = flags;
+	buffer_info.size  = size;
+	buffer_info.usage = flags;
 
-	const bool with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
+	const bool              with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
 	VmaAllocationCreateInfo allocation_info {};
-	allocation_info.flags =
-	    VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | AllocationFlags(usage);
+	allocation_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | AllocationFlags(usage);
 	allocation_info.usage = AllocationUsage(usage);
 	allocation_info.preferredFlags = usage == MemoryUsage::DeviceLocal
 	                                     ? VkMemoryPropertyFlags {}
@@ -81,15 +80,32 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
-	const auto        result        = static_cast<vk::Result>(vmaCreateBuffer(
-	    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
-	    &native_buffer, &m_allocation, &allocation_result));
+	auto              result        = static_cast<vk::Result>(
+	    vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
+	                    &allocation_info, &native_buffer, &m_allocation, &allocation_result));
+	if (result == vk::Result::eErrorOutOfDeviceMemory) {
+		// These buffers are required for rendering. The reported budget is advisory;
+		// let the driver attempt the allocation before treating it as a fatal failure.
+		LOGF("Buffer allocation ran out of device memory with budget enforcement: size=%" PRIu64
+		     ", memory_usage=%u; retrying without the budget limit\n",
+		     size, static_cast<unsigned>(usage));
+		graphics.LogMemoryBudget();
+		allocation_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+		result = static_cast<vk::Result>(
+		    vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
+		                    &allocation_info, &native_buffer, &m_allocation, &allocation_result));
+		Log::WriteToConsoleAndLog(
+		    fmt::format("[lab-vram] buffer over budget: size=0x{:x} at 0x{:016x} result={}\n", size,
+		                cpu_address, vk::to_string(result)));
+	}
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
 		if (cpu_address == 0) {
-			Log::WriteToConsoleAndLog(fmt::format(
-			    "[lab-vram] buffer without a guest address failed: size=0x{:x} usage={} flags=0x{:x} result={}\n",
-			    size, static_cast<int>(usage), static_cast<uint32_t>(flags), static_cast<int>(result)));
+			Log::WriteToConsoleAndLog(
+			    fmt::format("[lab-vram] buffer without a guest address failed: size=0x{:x} "
+			                "usage={} flags=0x{:x} result={}\n",
+			                size, static_cast<int>(usage), static_cast<uint32_t>(flags),
+			                static_cast<int>(result)));
 		}
 		EXIT_NOT_IMPLEMENTED(cpu_address == 0);
 		return;
@@ -121,8 +137,7 @@ Buffer::~Buffer() {
 void Buffer::Flush(uint64_t offset, uint64_t size) {
 	EXIT_IF(m_mapped.empty() || offset > Size() || size > Size() - offset);
 	if (!IsCoherent() && size != 0) {
-		const auto result =
-		    vmaFlushAllocation(m_graphics->allocator, m_allocation, offset, size);
+		const auto result = vmaFlushAllocation(m_graphics->allocator, m_allocation, offset, size);
 		EXIT_NOT_IMPLEMENTED(static_cast<vk::Result>(result) != vk::Result::eSuccess);
 	}
 }
