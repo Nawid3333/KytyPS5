@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -85,6 +86,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	    &native_buffer, &m_allocation, &allocation_result));
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
+		if (cpu_address == 0) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[lab-vram] buffer without a guest address failed: size=0x{:x} usage={} flags=0x{:x} result={}\n",
+			    size, static_cast<int>(usage), static_cast<uint32_t>(flags), static_cast<int>(result)));
+		}
 		EXIT_NOT_IMPLEMENTED(cpu_address == 0);
 		return;
 	}
