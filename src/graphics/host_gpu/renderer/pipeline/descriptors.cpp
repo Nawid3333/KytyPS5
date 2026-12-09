@@ -608,8 +608,27 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		                           view_base)) {
 			// The layout stores no mip past MAX_MIP here, so a view starting in the chain ends at
 			// MAX_MIP; dynamic-mip shaders still count mips up to LAST_LEVEL.
-			if (base_level >= physical_levels ||
-			    resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
+			const bool lab_standalone =
+			    desc.info.IsTiled() && base_level >= physical_levels && image_layers == 1 &&
+			    !volume && desc.info.metadata.kind == ImageMetadataKind::None &&
+			    resource.mip_mode != ShaderRecompiler::IR::ImageMipMode::Dynamic;
+			if (lab_standalone) {
+				static std::atomic<uint32_t> lab_logged {0};
+				const auto                   mip = desc.info.MipExtent(base_level);
+				if (lab_logged.fetch_add(1) < 32u) {
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "[lab-2385] view past MAX_MIP as its own chain: base={} last={} max={} "
+					    "extent={}x{} -> {}x{} tile={} format={} address=0x{:x}\n",
+					    base_level, last_level, max_mip, width, height, mip.width, mip.height,
+					    static_cast<uint32_t>(tile), static_cast<uint32_t>(format), address));
+				}
+				desc.info.extent           = {mip.width, mip.height, 1u};
+				desc.info.resources.levels = view_levels;
+				desc.info.data.size        = 0;
+				desc.info.UpdateSize();
+				view_base = 0;
+			} else if (base_level >= physical_levels ||
+			           resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
 				EXIT("unsupported texture mip view changes physical layout: base=%u last=%u "
 				     "max=%u extent=%ux%ux%u tile=%u address=0x%llx words=%08x,%08x,%08x,%08x,"
 				     "%08x,%08x,%08x,%08x\n",
@@ -618,10 +637,12 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 				     value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3],
 				     value.dwords[4], value.dwords[5], value.dwords[6], value.dwords[7]);
 			}
-			view_levels                = physical_levels - base_level;
-			desc.info.resources.levels = physical_levels;
-			desc.info.data.size        = 0;
-			desc.info.UpdateSize();
+			if (!lab_standalone) {
+				view_levels                = physical_levels - base_level;
+				desc.info.resources.levels = physical_levels;
+				desc.info.data.size        = 0;
+				desc.info.UpdateSize();
+			}
 		}
 	} else {
 		desc.info.UpdateSize();
