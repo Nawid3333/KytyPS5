@@ -15,6 +15,7 @@
 #include <mutex>
 #include <semaphore>
 #include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -111,6 +112,13 @@ void LabPartialUpload(uint64_t address, uint32_t format, uint32_t tile, uint32_t
 void LabTextureUpload(uint64_t address, uint64_t bytes, uint32_t reasons, uint32_t format, uint32_t width,
                       uint32_t height, uint32_t levels, uint32_t layers, uint32_t binding, bool target,
                       uint32_t tile);
+void        LabR13Track(uint64_t address, uint64_t size);
+uint64_t    LabR13Tracked(uint64_t address, uint64_t size);
+bool        LabR13Allow(uint32_t kind, uint64_t key, uint32_t cap);
+void        LabR13Line(const std::string& text);
+std::string LabR13RecentWrites(uint64_t address, uint64_t size);
+void        LabR13BackingWrite(uint64_t vaddr, uint64_t size);
+void        LabR13DumpWrites();
 
 class LabFaultScope final {
 public:

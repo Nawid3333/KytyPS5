@@ -696,6 +696,9 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		}
 		std::fflush(stdout);
 	}
+	if (Libs::LibKernel::Memory::g_lab_exception_hook != nullptr) {
+		Libs::LibKernel::Memory::g_lab_exception_hook();
+	}
 	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
 	     " access=%u address=0x%016" PRIx64 "\n",
 	     static_cast<unsigned>(info->type), info->native_code, info->exception_address,

@@ -257,6 +257,7 @@ bool LabPendingHit(uint64_t vaddr, uint64_t size, LabPending& hit) {
 
 void LabBackingWrite(uint64_t vaddr, uint64_t size) {
 	LabGuestWrite(vaddr, size, "backing");
+	LabR13BackingWrite(vaddr, size);
 }
 
 std::string LabWords(const uint32_t* words, size_t count) {
@@ -390,6 +391,118 @@ void LabPartialUpload(uint64_t address, uint32_t format, uint32_t tile, uint32_t
 	    first_layer, layers));
 }
 
+namespace {
+struct LabR13WriteEntry {
+	uint64_t address = 0;
+	uint64_t size    = 0;
+	uint64_t us      = 0;
+};
+constexpr uint32_t                               LabR13MaxLines   = 3000;
+constexpr size_t                                 LabR13MaxTracked = 16;
+std::mutex                                       g_r13_mutex;
+std::vector<std::pair<uint64_t, uint64_t>>       g_r13_tracked;
+std::unordered_map<uint64_t, uint32_t>           g_r13_counts;
+uint32_t                                         g_r13_lines = 0;
+std::array<LabR13WriteEntry, 256>                g_r13_writes {};
+uint64_t                                         g_r13_write_next = 0;
+} // namespace
+
+void LabR13Track(uint64_t address, uint64_t size) {
+	std::scoped_lock lock(g_r13_mutex);
+	for (auto& [tracked, tracked_size]: g_r13_tracked) {
+		if (tracked == address) {
+			tracked_size = std::max(tracked_size, size);
+			return;
+		}
+	}
+	if (g_r13_tracked.size() < LabR13MaxTracked) {
+		g_r13_tracked.emplace_back(address, size);
+	}
+}
+
+uint64_t LabR13Tracked(uint64_t address, uint64_t size) {
+	std::scoped_lock lock(g_r13_mutex);
+	for (const auto& [tracked, tracked_size]: g_r13_tracked) {
+		if (address < tracked + tracked_size && tracked < address + size) {
+			return tracked;
+		}
+	}
+	return 0;
+}
+
+bool LabR13Allow(uint32_t kind, uint64_t key, uint32_t cap) {
+	std::scoped_lock lock(g_r13_mutex);
+	if (g_r13_lines >= LabR13MaxLines) {
+		return false;
+	}
+	auto& count = g_r13_counts[(uint64_t {kind} << 56u) ^ key];
+	if (count >= cap) {
+		return false;
+	}
+	++count;
+	++g_r13_lines;
+	return true;
+}
+
+void LabR13Line(const std::string& text) {
+	Log::WriteToConsoleAndLog(fmt::format("[lab-2244] r13 {:.3f} ms {}\n",
+	                                      static_cast<double>(LabNowUs()) / 1000.0, text));
+}
+
+std::string LabR13RecentWrites(uint64_t address, uint64_t size) {
+	std::scoped_lock lock(g_r13_mutex);
+	uint32_t         hits = 0;
+	LabR13WriteEntry last {};
+	for (const auto& entry: g_r13_writes) {
+		if (entry.size != 0 && entry.address < address + size && address < entry.address + entry.size) {
+			++hits;
+			if (entry.us >= last.us) {
+				last = entry;
+			}
+		}
+	}
+	if (hits == 0) {
+		return "write-backs 0";
+	}
+	return fmt::format("write-backs {} last 0x{:x} +0x{:x} at {:.3f} ms", hits, last.address, last.size,
+	                   static_cast<double>(last.us) / 1000.0);
+}
+
+void LabR13BackingWrite(uint64_t vaddr, uint64_t size) {
+	uint64_t hit = 0;
+	{
+		std::scoped_lock lock(g_r13_mutex);
+		g_r13_writes[g_r13_write_next++ % g_r13_writes.size()] = {vaddr, size, LabNowUs()};
+		for (const auto& [tracked, tracked_size]: g_r13_tracked) {
+			if (vaddr < tracked + tracked_size && tracked < vaddr + size) {
+				hit = tracked;
+				break;
+			}
+		}
+	}
+	if (hit != 0 && LabR13Allow(1, hit, 16)) {
+		LabR13Line(fmt::format("write-back 0x{:x} +0x{:x} into tracked img 0x{:x}", vaddr, size, hit));
+	}
+}
+
+void LabR13DumpWrites() {
+	std::unique_lock lock(g_r13_mutex, std::try_to_lock);
+	if (!lock.owns_lock()) {
+		return;
+	}
+	std::string text = "[lab-2244] r13 last guest write-backs before the exception (oldest first):\n";
+	const auto  count = std::min<uint64_t>(g_r13_write_next, 64);
+	for (uint64_t i = g_r13_write_next - count; i < g_r13_write_next; i++) {
+		const auto& entry = g_r13_writes[i % g_r13_writes.size()];
+		text += fmt::format("[lab-2244] r13   0x{:x} +0x{:x} at {:.3f} ms\n", entry.address, entry.size,
+		                    static_cast<double>(entry.us) / 1000.0);
+	}
+	text += fmt::format("[lab-2244] r13   now {:.3f} ms, {} write-backs in total\n",
+	                    static_cast<double>(LabNowUs()) / 1000.0, g_r13_write_next);
+	lock.unlock();
+	Log::WriteToConsoleAndLog(text);
+}
+
 void LabGuestWrite(uint64_t vaddr, uint64_t size, const char* who) {
 	LabPending hit;
 	if (size == 0 || !LabPendingHit(vaddr, size, hit)) {
@@ -423,6 +536,7 @@ LabFaultScope::~LabFaultScope() {
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	LibKernel::Memory::g_lab_backing_write_hook = LabBackingWrite;
+	LibKernel::Memory::g_lab_exception_hook     = LabR13DumpWrites;
 	m_gfx_cp = std::make_unique<CommandProcessor>(renderer, 0);
 	m_thread = std::jthread(ThreadRun, this);
 }

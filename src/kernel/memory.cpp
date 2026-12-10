@@ -799,6 +799,7 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 }
 
 void (*g_lab_backing_write_hook)(uint64_t vaddr, uint64_t size) = nullptr;
+void (*g_lab_exception_hook)()                                   = nullptr;
 
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	if (g_lab_backing_write_hook != nullptr) {

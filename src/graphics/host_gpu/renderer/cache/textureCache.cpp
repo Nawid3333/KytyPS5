@@ -27,8 +27,11 @@
 #include <limits>
 #include <mutex>
 #include <span>
+#include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 #include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
 
@@ -39,6 +42,116 @@ namespace {
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
+
+uint32_t    g_lab_r13_binding     = 255;
+uint32_t    g_lab_r13_view_layer  = 0;
+uint32_t    g_lab_r13_view_count  = 0;
+const char* g_lab_r13_download_via = "other";
+
+struct LabR13ImageFields {
+	uint64_t address = 0;
+	uint64_t size    = 0;
+	uint32_t format  = 0;
+	uint32_t tile    = 0;
+	uint32_t width   = 0;
+	uint32_t height  = 0;
+	uint32_t levels  = 0;
+	uint32_t layers  = 0;
+	uint32_t gpu     = 0;
+	uint32_t cpu     = 0;
+	uint32_t buf     = 0;
+	uint32_t rt      = 0;
+};
+
+LabR13ImageFields LabR13Fields(const ImageInfo& info) {
+	return {info.data.address, info.data.size, static_cast<uint32_t>(info.guest_format),
+	        static_cast<uint32_t>(info.tile_mode), info.extent.width, info.extent.height,
+	        info.resources.levels, info.resources.layers};
+}
+
+LabR13ImageFields LabR13Fields(const Image& image) {
+	auto fields = LabR13Fields(image.info);
+	fields.gpu  = image.IsGpuModified() ? 1u : 0u;
+	fields.cpu  = (image.IsDefinitelyCpuDirty() ? 1u : 0u) | (image.IsMaybeCpuDirty() ? 2u : 0u);
+	fields.buf  = image.IsBufferModified() ? 1u : 0u;
+	fields.rt   = image.usage.render_target ? 1u : 0u;
+	return fields;
+}
+
+std::string LabR13Text(const LabR13ImageFields& f) {
+	return fmt::format("img 0x{:x} size 0x{:x} fmt {} tile {} {}x{} levels {} layers {} gpu {} cpu {} buf {} rt {}",
+	                   f.address, f.size, f.format, f.tile, f.width, f.height, f.levels, f.layers, f.gpu,
+	                   f.cpu, f.buf, f.rt);
+}
+
+uint32_t LabR13FloatClass(uint32_t bits, uint32_t mantissa_bits) {
+	constexpr uint32_t exponent_max = 31;
+	const uint32_t     exponent     = (bits >> mantissa_bits) & exponent_max;
+	const uint32_t     mantissa     = bits & ((1u << mantissa_bits) - 1u);
+	if (exponent != exponent_max) {
+		return 0;
+	}
+	return mantissa != 0 ? 2u : 1u;
+}
+
+std::string LabR13Scan(uint64_t address, uint64_t size, Prospero::BufferFormat format) {
+	std::vector<uint32_t> words(size / sizeof(uint32_t));
+	if (words.empty() ||
+	    !LibKernel::Memory::TryReadSparseBacking(address, words.data(), words.size() * sizeof(uint32_t))) {
+		return "bytes unreadable";
+	}
+	uint64_t zero = 0;
+	uint64_t nan  = 0;
+	uint64_t inf  = 0;
+	uint64_t rest = 0;
+	uint64_t first_special = 0;
+	const auto count = [&](uint32_t cls, uint64_t offset) {
+		if (cls == 2u) {
+			++nan;
+		} else if (cls == 1u) {
+			++inf;
+		} else {
+			++rest;
+			return;
+		}
+		if (first_special == 0) {
+			first_special = offset + 1;
+		}
+	};
+	if (format == Prospero::BufferFormat::k11_11_10Float) {
+		for (size_t i = 0; i < words.size(); i++) {
+			const auto w = words[i];
+			if (w == 0) {
+				++zero;
+				continue;
+			}
+			count(std::max({LabR13FloatClass(w & 0x7ffu, 6), LabR13FloatClass((w >> 11u) & 0x7ffu, 6),
+			                LabR13FloatClass(w >> 22u, 5)}),
+			      i * sizeof(uint32_t));
+		}
+		return fmt::format("texels {} zero {} nan {} inf {} other {} first_special +0x{:x}", words.size(),
+		                   zero, nan, inf, rest, first_special == 0 ? 0 : first_special - 1);
+	}
+	if (format == Prospero::BufferFormat::k16_16_16_16Float) {
+		for (size_t i = 0; i + 1 < words.size(); i += 2) {
+			const auto lo = words[i];
+			const auto hi = words[i + 1];
+			if (lo == 0 && hi == 0) {
+				++zero;
+				continue;
+			}
+			count(std::max({LabR13FloatClass(lo & 0x7fffu, 10), LabR13FloatClass((lo >> 16u) & 0x7fffu, 10),
+			                LabR13FloatClass(hi & 0x7fffu, 10), LabR13FloatClass((hi >> 16u) & 0x7fffu, 10)}),
+			      i * sizeof(uint32_t));
+		}
+		return fmt::format("texels {} zero {} nan {} inf {} other {} first_special +0x{:x}", words.size() / 2,
+		                   zero, nan, inf, rest, first_special == 0 ? 0 : first_special - 1);
+	}
+	for (const auto w: words) {
+		(w == 0 ? zero : rest)++;
+	}
+	return fmt::format("words {} zero {} nonzero {}", words.size(), zero, rest);
+}
 
 // Hashes at most one tracker page of guest backing.
 [[nodiscard]] uint64_t HashBackingMemory(uint64_t address, uint64_t size) {
@@ -152,6 +265,10 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 		m_trigger_gc_memory = static_cast<uint64_t>(std::max<int64_t>((budget - threshold) / 2, 0));
 		m_retired_budget    = static_cast<uint64_t>(budget / 8);
 	}
+	LabR13Line(fmt::format("readback linear {} tiled {} storage {}, gc trigger {} pressure {} critical {} MiB",
+	                       m_readback_linear_images ? 1 : 0, m_readback_tiled_images ? 1 : 0,
+	                       m_readback_storage_images ? 1 : 0, m_trigger_gc_memory >> 20u,
+	                       m_pressure_gc_memory >> 20u, m_critical_gc_memory >> 20u));
 }
 
 TextureCache::~TextureCache() {
@@ -984,7 +1101,28 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	if (source.binding.is_bound || source.binding.is_target) {
 		source.binding.needs_rebind = true;
 	}
-	InitializeImage(expanded_id, CopiedLayers(source, m_slot_images[expanded_id]));
+	const auto lab_kept = CopiedLayers(source, m_slot_images[expanded_id]);
+	if (info.resources.layers > source.info.resources.layers) {
+		LabR13Track(info.data.address, info.data.size);
+		if (LabR13Allow(5, info.data.address, 4)) {
+			const auto lab_slice = info.data.size / std::max(info.resources.layers, 1u);
+			const auto lab_begin = info.data.address + lab_slice * source.info.resources.layers;
+			std::string lab_text = fmt::format(
+			    "expand to {} by bind {} view layer {}+{} from {} kept {} new layers at 0x{:x} +0x{:x}",
+			    LabR13Text(LabR13Fields(info)), g_lab_r13_binding, g_lab_r13_view_layer,
+			    g_lab_r13_view_count, LabR13Text(LabR13Fields(source)), lab_kept, lab_begin,
+			    info.data.End() - lab_begin);
+			uint32_t lab_neighbours = 0;
+			ForEachImageInRegion(lab_begin, info.data.End() - lab_begin, [&](ImageId id, Image& other) {
+				if (id != source_id && id != expanded_id && lab_neighbours++ < 4) {
+					lab_text += " | neighbour " + LabR13Text(LabR13Fields(other));
+				}
+			});
+			lab_text += fmt::format(" | neighbours {}", lab_neighbours);
+			LabR13Line(lab_text);
+		}
+	}
+	InitializeImage(expanded_id, lab_kept);
 	if (const auto view = source.info.SubresourceOf(info); view.mip >= 0) {
 		CopyImageMip(expanded_id, source_id, static_cast<uint32_t>(view.mip),
 		             static_cast<uint32_t>(view.layer));
@@ -1104,6 +1242,18 @@ void TextureCache::InitializeImage(ImageId id, uint32_t first_layer) {
 			LabPartialUpload(image.info.data.address, static_cast<uint32_t>(image.info.guest_format),
 			                 static_cast<uint32_t>(image.info.tile_mode), first_layer,
 			                 image.info.resources.layers);
+		}
+		if ((first_layer != 0 || LabR13Tracked(image.info.data.address, image.info.data.size) != 0) &&
+		    LabR13Allow(6, image.info.data.address, 6)) {
+			const auto& lab_range = range->data;
+			LabR13Line(fmt::format(
+			    "upload {} layers {}..{} source {}{} | bytes 0x{:x} +0x{:x}: {} | {}",
+			    LabR13Text(LabR13Fields(image)), first_layer, image.info.resources.layers,
+			    m_buffer_cache.IsRegionRegistered(lab_range.address, lab_range.size) ? "buffer" : "guest",
+			    m_buffer_cache.IsRegionGpuModified(lab_range.address, lab_range.size) ? " gpu-modified" : "",
+			    lab_range.address, lab_range.size,
+			    LabR13Scan(lab_range.address, lab_range.size, image.info.guest_format),
+			    LabR13RecentWrites(lab_range.address, lab_range.size)));
 		}
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(range->data.address, range->data.size);
@@ -1435,17 +1585,43 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		if (!result) {
 			// Later candidates resolve against a view's container and keep its layout, so
 			// only a new view replaces the view's mip and layer.
+			g_lab_r13_binding    = static_cast<uint32_t>(desc.type);
+			g_lab_r13_view_layer = desc.view_info.base_layer;
+			g_lab_r13_view_count = desc.view_info.layer_count;
 			for (const auto candidate: candidates) {
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
+				const auto* lab_before  = m_slot_images.try_get(candidate);
+				const auto  lab_cand    = lab_before != nullptr ? LabR13Fields(*lab_before) : LabR13ImageFields {};
+				const auto  lab_merged  = result;
 				const auto overlap = ResolveOverlap(merged_info, desc.type, candidate, result, exact_format);
 				if (overlap.image) {
 					result = overlap.image;
+				}
+				auto lab_hit = LabR13Tracked(desc.info.data.address, desc.info.data.size);
+				if (lab_hit == 0 && lab_cand.size != 0) {
+					lab_hit = LabR13Tracked(lab_cand.address, lab_cand.size);
+				}
+				if (lab_hit != 0 && LabR13Allow(2, lab_hit, 24)) {
+					const auto* lab_after = m_slot_images.try_get(candidate);
+					const auto* lab_res   = result ? m_slot_images.try_get(result) : nullptr;
+					LabR13Line(fmt::format(
+					    "find req {} bind {} view layer {}+{} level {}+{} | cand {} | merged before {} -> "
+					    "result {} view mip {} layer {} | cand {}",
+					    LabR13Text(LabR13Fields(desc.info)), static_cast<uint32_t>(desc.type),
+					    desc.view_info.base_layer, desc.view_info.layer_count, desc.view_info.base_level,
+					    desc.view_info.level_count, LabR13Text(lab_cand), lab_merged ? "yes" : "no",
+					    lab_res != nullptr ? LabR13Text(LabR13Fields(*lab_res)) : std::string("none"),
+					    overlap.mip, overlap.layer,
+					    lab_after == nullptr || !lab_after->registered ? "freed"
+					    : overlap.image == candidate                  ? "kept as result"
+					                                                   : "kept"));
 				}
 				if (overlap.mip >= 0) {
 					view_mip   = overlap.mip;
 					view_layer = overlap.layer;
 				}
 			}
+			g_lab_r13_binding = 255;
 			// PS5: image heaps hold a descriptor per dynamic-resolution extent of a render target,
 			// and only one extent at an address holds data, so heap lookups create no second one.
 			if (!result && desc.heap &&
@@ -1479,6 +1655,13 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			if (needs_color || (exact_format && resolved.info.pixel_format != desc.info.pixel_format)) {
 				result = {};
 			} else if (resolved.info.resources < desc.info.resources) {
+				if (const auto lab_hit = LabR13Tracked(resolved.info.data.address, resolved.info.data.size);
+				    lab_hit != 0 && LabR13Allow(9, lab_hit, 8)) {
+					LabR13Line(fmt::format("find frees smaller {} for req {} bind {}",
+					                       LabR13Text(LabR13Fields(resolved)),
+					                       LabR13Text(LabR13Fields(desc.info)),
+					                       static_cast<uint32_t>(desc.type)));
+				}
 				FreeImage(result);
 				result = {};
 			}
@@ -1490,6 +1673,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			                                    inserted.info.data.size)) {
 				inserted.MarkBufferModified();
 			}
+			if (const auto lab_hit = LabR13Tracked(inserted.info.data.address, inserted.info.data.size);
+			    lab_hit != 0 && LabR13Allow(10, lab_hit, 8)) {
+				LabR13Line(fmt::format("find inserts new {} bind {} view layer {}+{}",
+				                       LabR13Text(LabR13Fields(inserted)), static_cast<uint32_t>(desc.type),
+				                       desc.view_info.base_layer, desc.view_info.layer_count));
+			}
 		}
 		auto& image = m_slot_images[result];
 		if (view_mip >= 0) {
@@ -1497,6 +1686,19 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		}
 		if (view_layer >= 0) {
 			desc.view_info.base_layer = static_cast<uint32_t>(view_layer);
+		}
+		if (const auto lab_hit = LabR13Tracked(image.info.data.address, image.info.data.size); lab_hit != 0) {
+			const uint64_t lab_key = ((image.info.data.address >> 16u) & 0xffffffffffu) |
+			                         (uint64_t {static_cast<uint32_t>(desc.type) & 0xfu} << 40u) |
+			                         (uint64_t {desc.view_info.base_layer & 0xffu} << 44u) |
+			                         (uint64_t {desc.view_info.base_level & 0xfu} << 52u);
+			if (LabR13Allow(3, lab_key, 1) && LabR13Allow(4, lab_hit, 24)) {
+				LabR13Line(fmt::format("use {} as bind {} view layer {}+{} level {}+{} desc layers {} at 0x{:x}",
+				                       LabR13Text(LabR13Fields(image)), static_cast<uint32_t>(desc.type),
+				                       desc.view_info.base_layer, desc.view_info.layer_count,
+				                       desc.view_info.base_level, desc.view_info.level_count,
+				                       desc.info.resources.layers, desc.info.data.address));
+			}
 		}
 		if (desc.type == BindingType::DepthTarget && image.depth_id) {
 			// The combined attachment already owns this stencil plane.
@@ -1993,6 +2195,20 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	DownloadImage(image, *download.buffer, download.offset, range.size,
 	              image.info.resources.levels);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureDownloadBytes, range.size);
+	{
+		static std::unordered_map<uint64_t, uint64_t> lab_downloads;
+		static uint64_t                               lab_other = 0;
+		const bool lab_known = lab_downloads.contains(range.address) || lab_downloads.size() < 64;
+		const auto lab_count = lab_known ? ++lab_downloads[range.address] : ++lab_other;
+		if (lab_count == 1 || lab_count == 10 || lab_count == 100 || lab_count == 1000 ||
+		    lab_count == 10000 || lab_count == 100000) {
+			LabR13Line(fmt::format(
+			    "download #{} {} via {} {} tracked 0x{:x} used {} MiB",
+			    lab_count, lab_known ? "of this address" : "of other addresses", g_lab_r13_download_via,
+			    LabR13Text(LabR13Fields(image)), LabR13Tracked(range.address, range.size),
+			    m_total_used_memory >> 20u));
+		}
+	}
 	vk::BufferMemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
 	                        vk::AccessFlagBits::eShaderWrite;
@@ -2144,6 +2360,11 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	for (const auto id: image_ids) {
 		auto& owner = m_slot_images[id];
 		if (owner.Overlaps(address, size)) {
+			if (const auto lab_hit = LabR13Tracked(owner.info.data.address, owner.info.data.size);
+			    lab_hit != 0 && LabR13Allow(7, lab_hit, 8)) {
+				LabR13Line(fmt::format("cpu write 0x{:x} +0x{:x} dirties {}", address, size,
+				                       LabR13Text(LabR13Fields(owner))));
+			}
 			owner.MarkCpuDirty();
 			UntrackImage(id);
 			continue;
@@ -2278,10 +2499,12 @@ void TextureCache::RunGarbageCollector() {
 			}
 		}
 	};
+	g_lab_r13_download_via = "gc";
 	collect(false);
 	if (m_total_used_memory >= m_critical_gc_memory) {
 		collect(true);
 	}
+	g_lab_r13_download_via = "other";
 }
 
 void TextureCache::ProcessDownloadImages() {
@@ -2298,11 +2521,13 @@ bool TextureCache::WriteBackImages() {
 bool TextureCache::DownloadQueuedImages() {
 	std::scoped_lock lock {m_lock};
 	bool             downloaded = false;
+	g_lab_r13_download_via      = "queued";
 	for (const auto id: m_download_images) {
 		if (m_slot_images[id].IsGpuModified()) {
 			downloaded |= DownloadImageMemory(id);
 		}
 	}
+	g_lab_r13_download_via = "other";
 	m_download_images.clear();
 	return downloaded;
 }
