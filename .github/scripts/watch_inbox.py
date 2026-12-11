@@ -44,6 +44,7 @@ FAILED = {"failure", "timed_out", "startup_failure"}
 SINCE_RE = re.compile(r"<!-- watch-since: (\S+) -->")
 STATE_RE = re.compile(r"<!-- state: (#\d+ [a-z-]+ [0-9a-f]+) -->")
 MENTION_RE = re.compile(r"@" + re.escape(USER) + r"\b", re.IGNORECASE)
+REF_RE = re.compile(r"(?<![\w/&])#(\d+)\b|github\.com/" + re.escape(UPSTREAM) + r"/(?:issues|pull)/(\d+)")
 
 
 class RateLow(Exception):
@@ -294,6 +295,7 @@ class Collector:
         self.threads = {}
         self.events = []
         self.participated = None
+        self.new_prs = []
 
     def in_window(self, stamp):
         return stamp is not None and self.since <= parse_ts(stamp) < self.until
@@ -346,6 +348,9 @@ class Collector:
         params = {"state": "all", "sort": "updated", "direction": "desc", "since": iso(self.since)}
         for item in self.api.pages(f"/repos/{UPSTREAM}/issues", params):
             self.remember(item)
+            if "pull_request" in item and self.in_window(item.get("created_at")) \
+                    and not same_user((item.get("user") or GHOST)["login"]):
+                self.new_prs.append(item)
 
     def comments(self):
         params = {"since": iso(self.since), "sort": "created", "direction": "asc"}
@@ -367,6 +372,26 @@ class Collector:
                 line = c.get("line") or c.get("original_line")
                 kind = f"inline {where}:{line}" if line else f"inline {where}"
                 self.add(number, c["created_at"], kind, c["html_url"], c["user"], c["body"])
+
+    def commented_on(self, number):
+        return any(same_user((c.get("user") or GHOST)["login"])
+                   for c in self.api.tail(f"/repos/{UPSTREAM}/issues/{number}/comments"))
+
+    def links(self):
+        """New PRs whose title or body names a thread USER is in (Refs #N, Fixes #N, a link). Nawid 2026-12-11:
+        #2765's reporter opened his fix PR #2768 ("Refs #2765") and the inbox never showed it."""
+        for pr in self.new_prs:
+            text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
+            refs = {int(a or b) for a, b in REF_RE.findall(text)} - {pr["number"]}
+            for number in sorted(refs):
+                try:
+                    ours = self.wanted(number, "") or self.commented_on(number)
+                except RuntimeError as err:
+                    print(f"::warning::#{number} named by #{pr['number']} not readable: {err}")
+                    continue
+                if ours:
+                    self.add(number, pr["created_at"], f"linked by PR #{pr['number']}", pr["html_url"],
+                             pr.get("user") or GHOST, pr.get("title") or "")
 
     def closures(self):
         for number, info in self.threads.items():
@@ -491,6 +516,7 @@ def main():
         print(f"{len(collect.threads)} upstream issues and PRs updated in the window")
         collect.comments()
         collect.review_comments()
+        collect.links()
         collect.closures()
         state = collect.own_prs(previous)
     except RateLow as err:
