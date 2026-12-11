@@ -576,7 +576,16 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		destination.CopyImage(source);
 	} else if (!CopyD16(destination, source)) {
 		if (source.backing.samples != 1 || destination.backing.samples != 1) {
-			EXIT("TextureCache: cross-format multisample image copy is unsupported\n");
+			EXIT("TextureCache: cross-format multisample image copy is unsupported: source %s x%u type %s "
+			     "depth=%d transform=%u, destination %s x%u type %s depth=%d transform=%u, "
+			     "maintenance8=%d\n",
+			     vk::to_string(source.backing.format).c_str(), source.backing.samples,
+			     vk::to_string(source.backing.image_type).c_str(), source_depth ? 1 : 0,
+			     static_cast<uint32_t>(source.info.GetColorTransform()),
+			     vk::to_string(destination.backing.format).c_str(), destination.backing.samples,
+			     vk::to_string(destination.backing.image_type).c_str(), dest_depth ? 1 : 0,
+			     static_cast<uint32_t>(destination.info.GetColorTransform()),
+			     m_graphics.maintenance8_enabled ? 1 : 0);
 		}
 		auto& copy_buffer = m_buffer_cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
 		destination.CopyImageWithBuffer(source, copy_buffer, m_tiler);
