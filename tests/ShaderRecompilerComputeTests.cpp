@@ -25908,7 +25908,12 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::V_CVT_F64_F32:
   case Opcode::V_CVT_F64_U32:
   case Opcode::V_RCP_F64:
+  case Opcode::V_CVT_I32_F64:
+  case Opcode::V_CVT_U32_F64:
   case Opcode::V_RSQ_F64:
+  case Opcode::V_SQRT_F64:
+  case Opcode::V_RNDNE_F64:
+  case Opcode::V_LDEXP_F64:
   case Opcode::V_FRACT_F64:
   case Opcode::V_MUL_F64:
   case Opcode::V_FMA_F64:
@@ -26002,6 +26007,8 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::V_CMPX_NLT_F32:
   case Opcode::V_CMP_CLASS_F32:
   case Opcode::V_CMPX_CLASS_F32:
+  case Opcode::V_CMP_CLASS_F64:
+  case Opcode::V_CMPX_CLASS_F64:
   case Opcode::V_CMP_CLASS_F16:
   case Opcode::V_CMPX_CLASS_F16:
   case Opcode::V_CMP_LT_F16:
@@ -34390,6 +34397,7 @@ TestCase VectorRoundF64EdgesAndModifiers() {
     switch (opcode) {
       case 0x17: return std::trunc(value);
       case 0x18: return std::ceil(value);
+      case 0x19: return std::nearbyint(value);
       case 0x1a: return std::floor(value);
       default: std::abort();
     }
@@ -34399,7 +34407,7 @@ TestCase VectorRoundF64EdgesAndModifiers() {
     AppendStoreVgpr(&test.code, reg + 1, static_cast<u32>(test.expected.size() + 1));
     test.expected.insert(test.expected.end(), {u32(bits), u32(bits >> 32)});
   };
-  for (const u32 opcode : {0x17u, 0x18u, 0x1au}) {
+  for (const u32 opcode : {0x17u, 0x18u, 0x19u, 0x1au}) {
     for (u32 i = 0; i < sources.size(); i++) {
       for (u32 word = 0; word < 2; word++) {
         AppendVMovU32(&test.code, 30, (i * 2 + word) * 4);
@@ -34433,9 +34441,10 @@ TestCase VectorRoundF64EdgesAndModifiers() {
   AppendEnd(&test.code);
   test.initial.resize(test.expected.size());
   test.opcodes = {O::V_MOV_B32, O::S_MOV_B32, O::S_MOV_B64, O::BUFFER_LOAD_DWORD,
-                  O::V_TRUNC_F64, O::V_CEIL_F64, O::V_FLOOR_F64, O::V_CMP_EQ_F64,
+                  O::V_TRUNC_F64, O::V_CEIL_F64, O::V_RNDNE_F64, O::V_FLOOR_F64, O::V_CMP_EQ_F64,
                   O::BUFFER_STORE_DWORD, O::S_ENDPGM};
-  test.required_spirv = {"OpCapability Float64", "OpTypeFloat 64", "Trunc", "Ceil", "Floor"};
+  test.required_spirv = {"OpCapability Float64", "OpTypeFloat 64", "Trunc", "Ceil", "Floor",
+                         "RoundEven"};
   return test;
 }
 
@@ -34513,6 +34522,146 @@ TestCase VectorRsqF64CapturedAndEdges() {
                   O::V_MUL_F64,     O::V_CVT_F32_F64, O::V_AND_B32,
                   O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   test.required_spirv = {"OpCapability Float64", "OpTypeFloat 64", "InverseSqrt"};
+  return test;
+}
+
+TestCase VectorF64LdexpClassAndIntegerConversions() {
+  using O = ShaderOpcode;
+  struct Row {
+    uint64_t source;
+    int32_t exponent;
+    u32 mask;
+    std::optional<uint64_t> scaled;
+    u32 as_i32;
+    u32 as_u32;
+    u32 matches;
+  };
+  constexpr std::array<Row, 19> rows{{
+      {0x3ff0000000000000ull, 10, 0x100, 0x4090000000000000ull, 1, 1, 1},
+      {0xc008000000000000ull, 4, 0x008, 0xc048000000000000ull, 0xfffffffdu, 0, 1},
+      {0x4004000000000000ull, 0, 0x3f7, 0x4004000000000000ull, 2, 2, 1},
+      {0x400c000000000000ull, 1, 0x0ff, 0x401c000000000000ull, 3, 3, 0},
+      {0x0010000000000000ull, 256, 0x100, 0x1010000000000000ull, 0, 0, 1},
+      {0x8000000000000000ull, 7, 0x020, 0x8000000000000000ull, 0, 0, 1},
+      {0, 7, 0x020, 0, 0, 0, 0},
+      {0x7ff0000000000000ull, 5, 0x200, 0x7ff0000000000000ull, 0x7fffffffu, 0xffffffffu, 1},
+      {0xfff0000000000000ull, 5, 0x004, 0xfff0000000000000ull, 0x80000000u, 0, 1},
+      {0x7ff8123456789abcull, 3, 0x002, std::nullopt, 0, 0, 1},
+      {0x7ff0000000000001ull, 3, 0x001, std::nullopt, 0, 0, 1},
+      {0x7ff0000000000001ull, 3, 0x202, std::nullopt, 0, 0, 0},
+      {0x0000000000000001ull, 0, 0x080, std::nullopt, 0, 0, 1},
+      {0x8000000000000001ull, 0, 0x010, std::nullopt, 0, 0, 1},
+      {0x41dfffffffe00000ull, -1, 0, 0x41cfffffffe00000ull, 0x7fffffffu, 0x7fffffffu, 0},
+      {0x41e0000000000000ull, -1, 0, 0x41d0000000000000ull, 0x7fffffffu, 0x80000000u, 0},
+      {0xc1e0000000200000ull, -1, 0, 0xc1d0000000200000ull, 0x80000000u, 0, 0},
+      {0x41effffffffccccdull, -1, 0, 0x41dffffffffccccdull, 0x7fffffffu, 0xffffffffu, 0},
+      {0xbfe0000000000000ull, -1, 0, 0xbfd0000000000000ull, 0, 0, 0}}};
+  TestCase test;
+  test.name = "VectorF64LdexpClassAndIntegerConversions";
+  for (const auto& row : rows) {
+    test.initial.insert(test.initial.end(), {u32(row.source), u32(row.source >> 32),
+                                             static_cast<u32>(row.exponent), row.mask});
+  }
+  test.expected = test.initial;
+  const auto store = [&](u32 reg, u32 expected) {
+    AppendStoreVgpr(&test.code, reg, static_cast<u32>(test.expected.size()));
+    test.expected.push_back(expected);
+  };
+  const auto load_row = [&](u32 index) {
+    for (u32 word = 0; word < 4; word++) {
+      AppendVMovU32(&test.code, 30, (index * 4 + word) * 4);
+      AppendBufferLoadDword(&test.code, 2 + word, 30);
+    }
+  };
+  for (u32 i = 0; i < rows.size(); i++) {
+    const auto& row = rows[i];
+    load_row(i);
+    AppendVop3(&test.code, 0x168, 6, Vgpr(2), Vgpr(4));
+    test.code.push_back(EncodeVop1(0x03, 8, Vgpr(2)));
+    test.code.push_back(EncodeVop1(0x15, 9, Vgpr(2)));
+    test.code.push_back(EncodeVopc(0xa8, Vgpr(2), 5));
+    AppendVMovU32(&test.code, 10, 0);
+    AppendVMovU32(&test.code, 11, 1);
+    test.code.push_back(EncodeVop2(0x01, 10, Vgpr(10), 11));
+    if (row.scaled) {
+      store(6, u32(*row.scaled));
+      store(7, u32(*row.scaled >> 32));
+    }
+    store(8, row.as_i32);
+    store(9, row.as_u32);
+    store(10, row.matches);
+  }
+  load_row(1);
+  AppendVop3(&test.code, 0x168, 6, Vgpr(2), InlineU32(1), 0, 1, 0, false, 0, 1);
+  store(6, 0);
+  store(7, 0xc0180000u);
+  AppendVMovU32(&test.code, 10, 5);
+  test.code.push_back(EncodeSop1(0x04, 12, 126));
+  test.code.push_back(EncodeVopc(0xb8, Vgpr(2), 5));
+  AppendVMovU32(&test.code, 10, 6);
+  AppendVMovU32(&test.code, 5, 0x100);
+  test.code.push_back(EncodeVopc(0xb8, Vgpr(2), 5));
+  AppendVMovU32(&test.code, 10, 7);
+  test.code.push_back(EncodeSop1(0x04, 126, 12));
+  store(10, 6);
+  constexpr std::array<std::array<uint64_t, 2>, 4> roots{{
+      {0x4022000000000000ull, 0x4008000000000000ull},
+      {0x4002000000000000ull, 0x3ff8000000000000ull},
+      {0, 0},
+      {0x7ff0000000000000ull, 0x7ff0000000000000ull}}};
+  for (const auto& [source, expected] : roots) {
+    AppendVMovLiteral(&test.code, 2, u32(source));
+    AppendVMovLiteral(&test.code, 3, u32(source >> 32));
+    test.code.push_back(EncodeVop1(0x34, 6, Vgpr(2)));
+    store(6, u32(expected));
+    store(7, u32(expected >> 32));
+  }
+  AppendEnd(&test.code);
+  test.initial.resize(test.expected.size());
+  test.opcodes = {O::V_MOV_B32,        O::S_MOV_B64,        O::BUFFER_LOAD_DWORD, O::V_LDEXP_F64,
+                  O::V_CVT_I32_F64,    O::V_CVT_U32_F64,    O::V_CMP_CLASS_F64,   O::V_CNDMASK_B32,
+                  O::V_CMPX_CLASS_F64, O::V_SQRT_F64,       O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.required_spirv = {"OpCapability Float64", "Ldexp", "OpConvertFToS", "OpConvertFToU", "Sqrt"};
+  return test;
+}
+
+TestCase VectorSqrtF64CompiledSequence() {
+  using O = ShaderOpcode;
+  constexpr std::array<uint64_t, 11> sources{
+      0x4010000000000000ull, 0x4000000000000000ull, 0x3fb999999999999aull, 0x7e37e43c8800759cull,
+      0x01a56e1fc2f8f359ull, 0x7fefffffffffffffull, 0x0010000000000000ull, 0,
+      0x8000000000000000ull, 0x7ff0000000000000ull, 0x419d6f34547df3b6ull};
+  constexpr std::array<u32, 37> sequence{
+      0x7e280280u, 0x7e2a02ffu, 0x10000000u, 0x7c422904u, 0xd5010016u, 0x01a90280u,
+      0x342e2c88u, 0xd568001eu, 0x00022f04u, 0x7e40631eu, 0xd5650022u, 0x0002411eu,
+      0xd5650020u, 0x0001e120u, 0xd54c0024u, 0x23c24520u, 0xd54c0022u, 0x048a4922u,
+      0xd54c0020u, 0x04824920u, 0xd54c0024u, 0x247a4522u, 0xd54c0022u, 0x048a4124u,
+      0xd54c0024u, 0x247a4522u, 0xd54c0020u, 0x048a4124u, 0x12302cffu, 0xffffff80u,
+      0xd5680020u, 0x00023120u, 0x7e3202ffu, 0x00000260u, 0x7d50331eu, 0x02143d20u,
+      0x02163f21u};
+  TestCase test;
+  test.name = "VectorSqrtF64CompiledSequence";
+  for (const auto bits : sources) {
+    test.initial.insert(test.initial.end(), {u32(bits), u32(bits >> 32)});
+  }
+  for (u32 i = 0; i < sources.size(); i++) {
+    const auto expected = std::bit_cast<uint64_t>(std::sqrt(std::bit_cast<double>(sources[i])));
+    for (u32 word = 0; word < 2; word++) {
+      AppendVMovU32(&test.code, 30, (i * 2 + word) * 4);
+      AppendBufferLoadDword(&test.code, 4 + word, 30);
+    }
+    test.code.insert(test.code.end(), sequence.begin(), sequence.end());
+    for (u32 word = 0; word < 2; word++) {
+      AppendStoreVgpr(&test.code, 10 + word, i * 2 + word);
+      test.expected.push_back(u32(expected >> (word * 32)));
+    }
+  }
+  AppendEnd(&test.code);
+  test.opcodes = {O::V_MOV_B32,   O::BUFFER_LOAD_DWORD, O::V_CMP_LT_F64,    O::V_CNDMASK_B32,
+                  O::V_LSHLREV_B32, O::V_LDEXP_F64,     O::V_RSQ_F64,       O::V_MUL_F64,
+                  O::V_FMA_F64,   O::V_MUL_I32_I24,     O::V_CMP_CLASS_F64, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  test.required_spirv = {"OpCapability Float64", "InverseSqrt", "Ldexp", "Fma"};
   return test;
 }
 
@@ -50864,6 +51013,8 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorMinMaxF64CapturedAndEdges);
   AddCase(VectorRoundF64EdgesAndModifiers);
   AddCase(VectorRsqF64CapturedAndEdges);
+  AddCase(VectorF64LdexpClassAndIntegerConversions);
+  AddCase(VectorSqrtF64CompiledSequence);
   AddCase(VectorFractF64CapturedChainRuntimeExec);
   AddCase(VectorF64ModesModifiersAndExec);
   AddCase(VectorF64WideningConversions);
@@ -58844,6 +58995,8 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, VectorMinMaxF64CapturedAndEdges());
     RunCase(&vulkan, VectorRoundF64EdgesAndModifiers());
     RunCase(&vulkan, VectorRsqF64CapturedAndEdges());
+    RunCase(&vulkan, VectorF64LdexpClassAndIntegerConversions());
+    RunCase(&vulkan, VectorSqrtF64CompiledSequence());
     RunCase(&vulkan, VectorFractF64CapturedChainRuntimeExec());
     RunCase(&vulkan, VectorF64ModesModifiersAndExec());
     return 0;

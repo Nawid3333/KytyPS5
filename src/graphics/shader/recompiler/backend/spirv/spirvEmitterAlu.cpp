@@ -161,6 +161,27 @@ uint32_t EmitConvertU32F32(EmitterState& state, uint32_t arg0) {
 	return EmitF32ToU32(state, arg0, false);
 }
 
+static uint32_t EmitF64ToU32(EmitterState& state, uint32_t src, uint32_t min_high, uint32_t max_low,
+                             uint32_t max_high, spv::Op convert, uint32_t type) {
+	const auto min = state.builder.Constant(spv::OpConstant, TypeF64(state), 0u, min_high);
+	const auto max = state.builder.Constant(spv::OpConstant, TypeF64(state), max_low, max_high);
+	return Unary(state, convert, type,
+	             EmitExt(state, TypeF64(state), GLSLstd450NClamp, {src, min, max}));
+}
+
+uint32_t EmitConvertS32F64(EmitterState& state, uint32_t arg0) {
+	const auto converted = Unary(state, spv::OpBitcast, TypeU32(state),
+	                             EmitF64ToU32(state, arg0, 0xc1e00000u, 0xffc00000u, 0x41dfffffu,
+	                                          spv::OpConvertFToS, TypeI32(state)));
+	return Select(state, TypeU32(state), EmitFPIsNan64(state, arg0), ConstantU32(state, 0),
+	              converted);
+}
+
+uint32_t EmitConvertU32F64(EmitterState& state, uint32_t arg0) {
+	return EmitF64ToU32(state, arg0, 0u, 0xffe00000u, 0x41efffffu, spv::OpConvertFToU,
+	                    TypeU32(state));
+}
+
 uint32_t EmitConvertF32F64(EmitterState& state, uint32_t arg0) {
 	const auto converted = Unary(state, spv::OpFConvert, TypeF32(state), arg0);
 	const auto source    = EmitNative<spv::OpCompositeExtract, IR::Type::U32>(
@@ -309,6 +330,11 @@ uint32_t EmitFPLog2(EmitterState& state, uint32_t arg0) {
 uint32_t EmitFPLdexp(EmitterState& state, uint32_t arg0, uint32_t arg1) {
 	const auto exponent = Unary(state, spv::OpBitcast, TypeI32(state), arg1);
 	return EmitExt(state, TypeF32(state), GLSLstd450Ldexp, {arg0, exponent});
+}
+
+uint32_t EmitFPLdexp64(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	const auto exponent = Unary(state, spv::OpBitcast, TypeI32(state), arg1);
+	return EmitExt(state, TypeF64(state), GLSLstd450Ldexp, {arg0, exponent});
 }
 
 uint32_t EmitFPSin(EmitterState& state, uint32_t arg0) {

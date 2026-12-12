@@ -86,15 +86,19 @@ constexpr OpcodeMap VOP1_OPCODE_LIST[] = {
     {0x00u, Opcode::V_NOP},
     {0x01u, Opcode::V_MOV_B32},
     {0x02u, Opcode::V_READFIRSTLANE_B32},
+    {0x03u, Opcode::V_CVT_I32_F64},
     {0x04u, Opcode::V_CVT_F64_I32},
     {0x0fu, Opcode::V_CVT_F32_F64},
     {0x10u, Opcode::V_CVT_F64_F32},
+    {0x15u, Opcode::V_CVT_U32_F64},
     {0x16u, Opcode::V_CVT_F64_U32},
     {0x17u, Opcode::V_TRUNC_F64},
     {0x18u, Opcode::V_CEIL_F64},
+    {0x19u, Opcode::V_RNDNE_F64},
     {0x1au, Opcode::V_FLOOR_F64},
     {0x2fu, Opcode::V_RCP_F64},
     {0x31u, Opcode::V_RSQ_F64},
+    {0x34u, Opcode::V_SQRT_F64},
     {0x05u, Opcode::V_CVT_F32_I32},
     {0x06u, Opcode::V_CVT_F32_U32},
     {0x07u, Opcode::V_CVT_U32_F32},
@@ -206,9 +210,11 @@ constexpr VopcOpcodeInfo VOPC_OPCODE_LIST[] = {
     {0x9bu, Opcode::V_CMPX_LE_I16, false}, {0x9cu, Opcode::V_CMPX_GT_I16, false},
     {0x9du, Opcode::V_CMPX_NE_I16, false}, {0x9eu, Opcode::V_CMPX_GE_I16, false},
     {0x9fu, Opcode::V_CMPX_CLASS_F16, false},
+    {0xa8u, Opcode::V_CMP_CLASS_F64, false},
     {0xa9u, Opcode::V_CMP_LT_U16},         {0xaau, Opcode::V_CMP_EQ_U16},
     {0xabu, Opcode::V_CMP_LE_U16},         {0xacu, Opcode::V_CMP_GT_U16},
     {0xadu, Opcode::V_CMP_NE_U16},         {0xaeu, Opcode::V_CMP_GE_U16},
+    {0xb8u, Opcode::V_CMPX_CLASS_F64, false},
     {0xb9u, Opcode::V_CMPX_LT_U16, false}, {0xbau, Opcode::V_CMPX_EQ_U16, false},
     {0xbcu, Opcode::V_CMPX_GT_U16},        {0xbdu, Opcode::V_CMPX_NE_U16, false},
     {0xc0u, Opcode::V_CMP_F_U32},
@@ -265,6 +271,7 @@ constexpr OpcodeMap VOP3_OPCODE_LIST[] = {
     {0x165u, Opcode::V_MUL_F64},
     {0x166u, Opcode::V_MIN_F64},
     {0x167u, Opcode::V_MAX_F64},
+    {0x168u, Opcode::V_LDEXP_F64},
     {0x148u, Opcode::V_BFE_U32},
     {0x149u, Opcode::V_BFE_I32},
     {0x14au, Opcode::V_BFI_B32},
@@ -466,6 +473,8 @@ bool IsVop1Float64Opcode(Opcode opcode) {
 	return opcode == Opcode::V_CVT_F64_I32 || opcode == Opcode::V_CVT_F32_F64 ||
 	       opcode == Opcode::V_CVT_F64_F32 || opcode == Opcode::V_CVT_F64_U32 ||
 	       opcode == Opcode::V_RCP_F64 || opcode == Opcode::V_RSQ_F64 ||
+	       opcode == Opcode::V_CVT_I32_F64 || opcode == Opcode::V_CVT_U32_F64 ||
+	       opcode == Opcode::V_SQRT_F64 || opcode == Opcode::V_RNDNE_F64 ||
 	       opcode == Opcode::V_FRACT_F64 || opcode == Opcode::V_TRUNC_F64 ||
 	       opcode == Opcode::V_CEIL_F64 || opcode == Opcode::V_FLOOR_F64;
 }
@@ -475,7 +484,11 @@ bool IsVop1FloatSourceOpcode(Opcode opcode) {
 		case Opcode::V_CVT_F32_F64:
 		case Opcode::V_CVT_F64_F32:
 		case Opcode::V_RCP_F64:
+		case Opcode::V_CVT_I32_F64:
+		case Opcode::V_CVT_U32_F64:
 		case Opcode::V_RSQ_F64:
+		case Opcode::V_SQRT_F64:
+		case Opcode::V_RNDNE_F64:
 		case Opcode::V_FRACT_F64:
 		case Opcode::V_TRUNC_F64:
 		case Opcode::V_CEIL_F64:
@@ -643,6 +656,7 @@ bool IsVop1SdwaDestinationSupported(Opcode opcode, uint32_t dst_sel, uint32_t ds
 
 bool UsesInexactClampControl(Opcode opcode) {
 	return opcode == Opcode::V_CVT_U32_F32 || opcode == Opcode::V_CVT_I32_F32 ||
+	       opcode == Opcode::V_CVT_U32_F64 || opcode == Opcode::V_CVT_I32_F64 ||
 	       opcode == Opcode::V_CVT_U16_F16 || opcode == Opcode::V_CVT_I16_F16;
 }
 
@@ -1060,6 +1074,7 @@ bool SupportsVopcSdwa(Opcode opcode) {
 	// SDWA operand handling is not implemented for 64-bit compares.
 	return opcode != Opcode::UNSUPPORTED &&
 	       (opcode < Opcode::V_CMP_F_F64 || opcode > Opcode::V_CMPX_TRU_F64) &&
+	       opcode != Opcode::V_CMP_CLASS_F64 && opcode != Opcode::V_CMPX_CLASS_F64 &&
 	       (opcode < Opcode::V_CMP_F_I64 || opcode > Opcode::V_CMPX_T_U64);
 }
 
@@ -1148,6 +1163,7 @@ uint32_t NativeVop3SourceCount(Opcode opcode) {
 		case Opcode::V_WRITELANE_B32:
 		case Opcode::V_CVT_PKRTZ_F16_F32:
 		case Opcode::V_LDEXP_F32:
+		case Opcode::V_LDEXP_F64:
 		case Opcode::V_BFM_B32:
 		case Opcode::V_BCNT_U32_B32:
 		case Opcode::V_CVT_PKNORM_I16_F32:
@@ -1289,7 +1305,8 @@ bool SupportsNativeVop3SourceModifiers(Opcode opcode) {
 		case Opcode::V_MIN3_F32:
 		case Opcode::V_MAX3_F32:
 		case Opcode::V_MED3_F32:
-		case Opcode::V_LDEXP_F32: return true;
+		case Opcode::V_LDEXP_F32:
+		case Opcode::V_LDEXP_F64: return true;
 		default: return false;
 	}
 }
@@ -1364,6 +1381,9 @@ bool HasUnsupportedNativeVop3Modifiers(Opcode opcode, bool permlane, bool mad_mi
 			// The high product fits in 32 bits, so clamp has no effect.
 			return abs != 0u || op_sel != 0u || omod != 0u || neg != 0u;
 		case Opcode::V_LDEXP_F32: return (abs & ~1u) != 0u || op_sel != 0u || (neg & ~1u) != 0u;
+		case Opcode::V_LDEXP_F64:
+			return (abs & ~1u) != 0u || op_sel != 0u || clamp != 0u || omod != 0u ||
+			       (neg & ~1u) != 0u;
 		case Opcode::V_CVT_F32_UBYTE0:
 		case Opcode::V_CVT_F32_UBYTE1:
 		case Opcode::V_CVT_F32_UBYTE2:
@@ -1438,6 +1458,7 @@ bool IsVopcCompareExec(Opcode opcode) {
 		case Opcode::V_CMPX_NE_I32:
 		case Opcode::V_CMPX_GE_I32:
 		case Opcode::V_CMPX_CLASS_F32:
+		case Opcode::V_CMPX_CLASS_F64:
 		case Opcode::V_CMPX_CLASS_F16:
 		case Opcode::V_CMPX_LT_U32:
 		case Opcode::V_CMPX_EQ_U32:

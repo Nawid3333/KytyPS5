@@ -77,12 +77,15 @@ void Translator::EmitFloatOrderedCompare(const Decoder::Instruction& inst, bool 
 	EmitCompareResult(inst, ordered ? ir.LogicalNot(unordered) : unordered, false);
 }
 
-void Translator::EmitFloatClassCompare(const Decoder::Instruction& inst, bool half) {
+void Translator::EmitFloatClassCompare(const Decoder::Instruction& inst, IR::Type type) {
+	const bool half  = type == IR::Type::F16;
 	const auto value = half ? IR::Value(Read16LaneBits(inst.src0, false))
-	                        : ReadOperand(inst.src0, IR::Type::F32);
+	                        : ReadOperand(inst.src0, type);
 	const auto mask = half ? IR::Value(Read16LaneBits(inst.src1, false))
 	                      : ReadOperand(inst.src1, IR::Type::U32);
-	const auto opcode = half ? IR::ValueOpcode::FPCmpClass16 : IR::ValueOpcode::FPCmpClass32;
+	const auto opcode = half                      ? IR::ValueOpcode::FPCmpClass16
+	                    : type == IR::Type::F64 ? IR::ValueOpcode::FPCmpClass64
+	                                            : IR::ValueOpcode::FPCmpClass32;
 	EmitCompareResult(inst, IR::U1(ir.Emit(opcode, {value, mask})), false);
 }
 

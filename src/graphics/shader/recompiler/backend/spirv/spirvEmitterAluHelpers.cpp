@@ -29,11 +29,10 @@ static uint32_t EmitClassMaskBitMatch(EmitterState& state, uint32_t mask, uint32
 	return EmitLogicalAndBool(state, selected, class_match);
 }
 
-static uint32_t EmitClassMaskBits(EmitterState& state, uint32_t bits, uint32_t mask, bool half) {
-	const uint32_t sign_mask     = half ? 0x8000u : 0x80000000u;
-	const uint32_t exponent_mask = half ? 0x7c00u : 0x7f800000u;
-	const uint32_t mantissa_mask = half ? 0x03ffu : 0x007fffffu;
-	const uint32_t quiet_mask    = half ? 0x0200u : 0x00400000u;
+static uint32_t EmitClassMaskBits(EmitterState& state, uint32_t bits, uint32_t mask,
+                                  uint32_t exponent_mask, uint32_t quiet_mask) {
+	const uint32_t mantissa_mask = (quiet_mask << 1u) - 1u;
+	const uint32_t sign_mask     = (exponent_mask | mantissa_mask) + 1u;
 	const auto     sign_bits     = EmitAndConstant(state, bits, sign_mask);
 	const auto     abs_bits      = EmitAndConstant(state, bits, sign_mask - 1u);
 	const auto     exponent_bits = EmitAndConstant(state, abs_bits, exponent_mask);
@@ -86,11 +85,24 @@ static uint32_t EmitClassMaskBits(EmitterState& state, uint32_t bits, uint32_t m
 }
 
 uint32_t EmitClassMaskF32(EmitterState& state, uint32_t value, uint32_t mask) {
-	return EmitClassMaskBits(state, EmitBitcastF32ToU32(state, value), mask, false);
+	return EmitClassMaskBits(state, EmitBitcastF32ToU32(state, value), mask, 0x7f800000u,
+	                         0x00400000u);
+}
+
+uint32_t EmitClassMaskF64(EmitterState& state, uint32_t value, uint32_t mask) {
+	const auto words = Unary(state, spv::OpBitcast, TypeU32Vector(state, 2), value);
+	const auto word  = [&](uint32_t index) {
+		return EmitNative<spv::OpCompositeExtract, IR::Type::U32>(state, words, index);
+	};
+	const auto low_mantissa =
+	    Select(state, TypeU32(state), EmitCompareU32Constant(state, spv::OpINotEqual, word(0u), 0),
+	           ConstantU32(state, 1), ConstantU32(state, 0));
+	return EmitClassMaskBits(state, EmitOrU32(state, word(1u), low_mantissa), mask, 0x7ff00000u,
+	                         0x00080000u);
 }
 
 uint32_t EmitClassMaskF16(EmitterState& state, uint32_t bits, uint32_t mask) {
-	return EmitClassMaskBits(state, bits, mask, true);
+	return EmitClassMaskBits(state, bits, mask, 0x7c00u, 0x0200u);
 }
 
 static uint32_t EmitMinMaxF32(EmitterState& state, uint32_t lhs, uint32_t rhs, uint32_t lhs_bits,
