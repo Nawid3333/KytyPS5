@@ -25,6 +25,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <ranges>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -2110,6 +2111,29 @@ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	}
 	found->second.clear_mask.set(slice, is_clear);
 	return true;
+}
+
+bool TextureCache::ConsumeMetaClears(CommandBuffer& command, ImageId id, uint32_t base_layer,
+                                     uint32_t layer_count, vk::ImageAspectFlags aspects,
+                                     const vk::ClearDepthStencilValue& clear) {
+	std::scoped_lock lock {m_lock};
+	const auto&      image = m_slot_images[id];
+	const auto       found = m_surface_metas.find(image.info.metadata.range.address);
+	if (image.info.metadata.kind != ImageMetadataKind::Htile || found == m_surface_metas.end()) {
+		return false;
+	}
+	vk::ClearValue value {};
+	value.depthStencil     = clear;
+	auto&      pending     = found->second.clear_mask;
+	const auto layers      = std::views::iota(base_layer, base_layer + layer_count);
+	const bool all_pending = std::ranges::all_of(layers, [&](auto i) { return pending.test(i); });
+	for (const auto layer: layers) {
+		if (!all_pending && aspects && pending.test(layer)) {
+			ClearImage(command, id, image.backing.format, {aspects, 0, 1, layer, 1}, value);
+		}
+		pending.reset(layer);
+	}
+	return all_pending;
 }
 
 bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {

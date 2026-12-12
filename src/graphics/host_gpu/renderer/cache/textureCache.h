@@ -85,6 +85,9 @@ public:
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
 	[[nodiscard]] bool ClearMeta(uint64_t address);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	[[nodiscard]] bool ConsumeMetaClears(CommandBuffer& command, ImageId id, uint32_t base_layer,
+	                                     uint32_t layer_count, vk::ImageAspectFlags aspects,
+	                                     const vk::ClearDepthStencilValue& clear);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
