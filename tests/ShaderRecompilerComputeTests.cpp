@@ -19316,6 +19316,76 @@ public:
                   std::bit_cast<uint32_t>(0.625f), std::bit_cast<uint32_t>(0.625f)},
               "layer86 clear missed, repeated, or changed adjacent layer85");
       DestroyBuffer(&high_slice_readback);
+
+      constexpr uint32_t layered_base = 85;
+      constexpr uint32_t layered_count = 2;
+      constexpr uint32_t layered_pending_masks = 1u << layered_count;
+      constexpr uint32_t layered_passes = layered_pending_masks + 1;
+      const auto layered_htile = high_slice_target.htile_data_base_addr;
+      const auto layered_extent = high_slice.desc.info.extent;
+      auto layered_target = high_slice_target;
+      layered_target.depth_view.slice_start = layered_base;
+      registers.SetDepthRenderTarget(layered_target);
+      RenderColorInfo single_layer_color{};
+      single_layer_color.desc = MakeLinearDesc(
+          base + 0x4c0000, layered_extent.width * layered_extent.height * sizeof(uint32_t),
+          vk::Format::eR8G8B8A8Unorm, Prospero::BufferFormat::k8_8_8_8UNorm,
+          Prospero::ImageType::kColor2D, layered_extent, 1, sizeof(uint32_t), 1);
+      single_layer_color.desc.type = BindingType::RenderTarget;
+      single_layer_color.desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+      single_layer_color.image_id = texture_cache.FindImage(single_layer_color.desc);
+      auto layered_readback = CreateHostBuffer(
+          name, layered_passes * layered_count * sizeof(uint32_t),
+          vk::BufferUsageFlagBits::eTransferDst, {});
+      std::vector<uint32_t> layered_expected;
+      for (uint32_t pass = 0; pass < layered_passes; ++pass) {
+        const bool single_layer_pass = pass == layered_pending_masks;
+        const auto pending = single_layer_pass ? layered_pending_masks - 1 : pass;
+        const auto rendered_layers = single_layer_pass ? 1u : layered_count;
+        vk::ClearValue prior_depth{};
+        prior_depth.depthStencil.depth = 0.625f;
+        TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(),
+            high_slice.image_id, {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 87},
+            prior_depth);
+        bool marked = texture_cache.ClearMeta(layered_htile);
+        for (uint32_t layer = 0; layer < layered_count; ++layer) {
+          const bool cleared = (pending >> layer) & 1u;
+          marked &= texture_cache.TouchMeta(layered_htile, layered_base + layer, cleared);
+          layered_expected.push_back(std::bit_cast<uint32_t>(
+              cleared && layer < rendered_layers ? 0.375f : 0.625f));
+        }
+        RenderDepthInfo layered{};
+        RenderExecutorTestAccess::ResolveRenderDepthTarget(
+            executor, scheduler.Current(), layered);
+        const auto rendering = RenderExecutorTestAccess::AcquireRenderTargets(
+            executor, scheduler.Current(), &single_layer_color, single_layer_pass ? 1 : 0,
+            layered);
+        Require(name, "layered HTile clear setup",
+                marked && layered.image_id == high_slice.image_id &&
+                    layered.desc.view_info.base_layer == layered_base &&
+                    layered.desc.view_info.layer_count == layered_count &&
+                    rendering.num_layers == rendered_layers,
+                "the layered depth view was not bound as requested");
+        Require(name, "layered HTile clear consumption",
+                !texture_cache.IsMetaCleared(layered_htile, layered_base) &&
+                    texture_cache.IsMetaCleared(layered_htile, layered_base + 1) ==
+                        single_layer_pass &&
+                    texture_cache.IsMetaCleared(layered_htile, layered_base - 1),
+                "a rendered layer kept its pending clear or an unrendered layer lost it");
+        scheduler.Current().BeginRendering(rendering);
+        scheduler.EndRendering();
+        RenderExecutorTestAccess::ResetBindings(executor);
+        const vk::BufferImageCopy copy{pass * layered_count * sizeof(uint32_t), 0, 0,
+            {vk::ImageAspectFlagBits::eDepth, 0, layered_base, layered_count}, {}, {1, 1, 1}};
+        texture_cache.GetImage(high_slice.image_id).Download(
+            std::span{&copy, 1}, layered_readback.buffer, 0, layered_readback.size);
+      }
+      scheduler.Current().Handle().pipelineBarrier2(readback_dependency);
+      scheduler.Finish();
+      Require(name, "layered HTile clear contents",
+              ReadBuffer(name, layered_readback, layered_expected.size()) == layered_expected,
+              "a pending layer was not cleared or a rendered layer was cleared again");
+      DestroyBuffer(&layered_readback);
       registers.SetDepthClearValue(0.0f);
 
       // DB override copies run with depth and stencil tests disabled.
