@@ -682,7 +682,14 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		// A task shader launches each record's groups and passes its draw parameters in a
 		// payload beside the LDS, the allocation pair and the Layer array; without room for
 		// it, the CPU reads the records.
-		if (state.indirect_draw &&
+#if defined(_WIN32)
+		// Lab: AMD's Windows driver hangs RDNA2 on the first task and mesh draw (#2302).
+		const bool task_shader_usable =
+		    m_graphics.GetPhysicalDeviceProperties().vendorID != 0x1002u;
+#else
+		const bool task_shader_usable = true;
+#endif
+		if (state.indirect_draw && task_shader_usable &&
 		    (mesh.lds_size_dwords + 2u + mesh.max_vertices +
 		     ShaderRecompiler::IR::PushData::MeshTaskPayloadDwordCount) * sizeof(uint32_t) <=
 		        limits.maxMeshPayloadAndSharedMemorySize) {
