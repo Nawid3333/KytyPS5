@@ -16,6 +16,7 @@
 #include <atomic>
 #include <bit>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <magic_enum.hpp>
@@ -1870,6 +1871,38 @@ bool IsAmmMemoryRange(uint64_t vaddr, size_t size) {
 	return size != 0 && ((vaddr | size) & (page_size - 1)) == 0 &&
 	       vaddr >= kExtendedMemoryBase && vaddr < kExtendedMemoryBase + kExtendedMemorySize &&
 	       size <= kExtendedMemoryBase + kExtendedMemorySize - vaddr;
+}
+
+bool LabHostCanWrite(uint64_t vaddr, std::string* state) {
+	char                 text[256] {};
+	bool                 writable = true;
+	VirtualRanges::Range range {};
+	{
+		std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+		if (g_virtual_ranges->Query(vaddr, 0, &range)) {
+			std::snprintf(text, sizeof(text),
+			              "guest range 0x%" PRIx64 "+0x%" PRIx64 " type=%d prot=0x%x memtype=%d",
+			              range.start, range.size, static_cast<int>(range.type), range.protection,
+			              range.memory_type);
+			writable = IsCommittedRangeType(range.type);
+		} else {
+			std::snprintf(text, sizeof(text), "no guest range");
+			writable = false;
+		}
+	}
+	*state = text;
+#if defined(_WIN32)
+	MEMORY_BASIC_INFORMATION info {};
+	if (VirtualQuery(reinterpret_cast<const void*>(vaddr), &info, sizeof(info)) != 0) {
+		std::snprintf(text, sizeof(text), ", host state=0x%lx protect=0x%lx type=0x%lx", info.State,
+		              info.Protect, info.Type);
+		*state += text;
+		// Without a guest range, committed host memory that is read-write is fine (thread stacks).
+		writable = info.State == MEM_COMMIT &&
+		           (writable || (info.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0);
+	}
+#endif
+	return writable;
 }
 
 // A PRT range holds its addresses without physical memory; CPU access faults.

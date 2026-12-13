@@ -14,21 +14,26 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <atomic>
-#include <cinttypes>
-#include <iterator>
 #include <variant>
 #include <vector>
+
+namespace Libs::LibKernel::Memory {
+// lab (#2504): false when the host cannot write vaddr; state says why.
+bool LabHostCanWrite(uint64_t vaddr, std::string* state);
+} // namespace Libs::LibKernel::Memory
 
 namespace Libs {
 
@@ -994,6 +999,96 @@ static int KYTY_SYSV_ABI AmmCommandBufferDestructor(void* command_buffer) {
 	return OK;
 }
 
+// lab (#2504): every AMM command, when it is queued and when it is done.
+struct LabAmmStep {
+	bool                              done   = false;
+	int                               result = 0;
+	uint32_t                          id     = 0;
+	CommandBufferState::AmmMapCommand command {};
+};
+static std::mutex              g_lab_mutex;
+static std::vector<LabAmmStep> g_lab_steps;
+
+static void LabRecordAmm(bool done, int result, uint32_t id,
+                         const CommandBufferState::AmmMapCommand& command) {
+	std::scoped_lock lock(g_lab_mutex);
+	g_lab_steps.push_back({done, result, id, command});
+}
+
+template <typename... Args>
+static void LabAppend(std::string* out, const char* format, Args... args) {
+	char text[512] {};
+	std::snprintf(text, sizeof(text), format, args...);
+	*out += text;
+}
+
+static void LabAppendAmmStep(std::string* out, size_t index) {
+	const auto& step = g_lab_steps[index];
+	LabAppend(out,
+	          "  %s #%zu kind=%u va=0x%" PRIx64 " size=0x%" PRIx64 " old_va=0x%" PRIx64
+	          " dmem=0x%" PRIx64 " type=%d prot=0x%x result=0x%08x\n",
+	          step.done ? "done  " : "queued", index, static_cast<uint32_t>(step.command.kind),
+	          step.command.va, step.command.size, step.command.old_va, step.command.dmem_offset,
+	          step.command.type, static_cast<uint32_t>(step.command.prot),
+	          static_cast<uint32_t>(step.result));
+}
+
+static void LabCheckRead(const std::filesystem::path& path, uint64_t file_offset,
+                         uint64_t destination, uint64_t size) {
+	static std::atomic<int> reports {0};
+	std::string             state;
+	uint64_t                bad = destination;
+	while (bad < destination + size && LibKernel::Memory::LabHostCanWrite(bad, &state)) {
+		bad = (bad | 0xffffu) + 1;
+	}
+	if (bad >= destination + size || reports.fetch_add(1) >= 4) {
+		return;
+	}
+	std::scoped_lock lock(g_lab_mutex);
+	std::string      out;
+	size_t           queued = 0;
+	size_t           failed = 0;
+	for (const auto& step: g_lab_steps) {
+		queued += step.done ? 0 : 1;
+		failed += step.result != 0 ? 1 : 0;
+	}
+	LabAppend(&out,
+	          "--- lab: APR read into memory the host cannot write ---\n"
+	          "read 0x%" PRIx64 "+0x%" PRIx64 " file offset 0x%" PRIx64 " %s\n"
+	          "first bad page 0x%" PRIx64 ": %s\n"
+	          "AMM commands: %zu queued, %zu done, %zu failed\n",
+	          destination, size, file_offset, path.filename().string().c_str(), bad, state.c_str(),
+	          queued, g_lab_steps.size() - queued, failed);
+	const auto touches = [&](const LabAmmStep& step) {
+		return (step.command.va < destination + size &&
+		        destination < step.command.va + step.command.size) ||
+		       (step.command.old_va != 0 && step.command.old_va < destination + size &&
+		        destination < step.command.old_va + step.command.size);
+	};
+	LabAppend(&out, "steps on this range (last 24):\n");
+	size_t shown = 0;
+	for (size_t i = g_lab_steps.size(); i-- > 0 && shown < 24;) {
+		if (touches(g_lab_steps[i])) {
+			LabAppendAmmStep(&out, i);
+			shown++;
+		}
+	}
+	LabAppend(&out, "failed steps (first 8):\n");
+	shown = 0;
+	for (size_t i = 0; i < g_lab_steps.size() && shown < 8; i++) {
+		if (g_lab_steps[i].result != 0) {
+			LabAppendAmmStep(&out, i);
+			shown++;
+		}
+	}
+	LabAppend(&out, "last 12 steps:\n");
+	for (size_t i = g_lab_steps.size() - std::min<size_t>(g_lab_steps.size(), 12);
+	     i < g_lab_steps.size(); i++) {
+		LabAppendAmmStep(&out, i);
+	}
+	Log::WriteToConsoleAndLog(out);
+}
+
 static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command) {
 	const bool allocate_prt = command.kind == AmmCommandKind::AllocatePaForPrt;
 	if (command.kind == AmmCommandKind::MapAuto || allocate_prt) {
@@ -1070,6 +1165,7 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 		} else {
 			result = ExecuteAmmMapCommand(command);
 		}
+		LabRecordAmm(true, result, 0, command);
 
 		if (result != OK) {
 			LOGF("\tAMM submit command failed: kind=%u va=0x%016" PRIx64 " dmem=0x%016" PRIx64
@@ -1216,6 +1312,11 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	if (out_submission_id != nullptr) {
 		AprShared::WriteGuest(reinterpret_cast<uint64_t>(out_submission_id), id);
 	}
+	for (const auto& entry: state.commands) {
+		if (const auto* map = std::get_if<CommandBufferState::AmmMapCommand>(&entry.data)) {
+			LabRecordAmm(false, 0, id, *map);
+		}
+	}
 	static CommandEngine apr_engine(7);
 	static CommandEngine amm_engine(3);
 	(amm ? amm_engine : apr_engine)
@@ -1275,6 +1376,8 @@ static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t 
 		file.Close();
 		return OK;
 	}
+
+	LabCheckRead(host_path, file_offset, destination, readable);
 
 	static thread_local std::vector<uint8_t> buffer;
 	const auto buffer_size = static_cast<size_t>(std::min<uint64_t>(APR_HOST_READ_CHUNK_SIZE, readable));
