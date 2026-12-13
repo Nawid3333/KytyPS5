@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -180,6 +181,11 @@ void Buffer::CommitSparse(uint64_t offset, uint64_t size) {
 	for (const auto& bind: binds) {
 		Fill(bind.resourceOffset, bind.size, 0);
 	}
+	static uint32_t committed = 0;
+	committed += static_cast<uint32_t>(binds.size());
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[lab-sparse] page table: {} of {} chunks of 1 MiB bound, first new chunk {}\n", committed,
+	    m_sparse_chunks.size(), binds.front().resourceOffset / SPARSE_CHUNK_SIZE));
 }
 
 void Buffer::Flush(uint64_t offset, uint64_t size) {
