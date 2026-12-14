@@ -12056,6 +12056,55 @@ public:
       gc_depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
       (void)RunPressureReadback(gc_depth, std::bit_cast<uint32_t>(0.75f));
 
+      constexpr uint32_t evicted_value = 0x3c5a3c5au;
+      constexpr uint32_t guest_value = 0x51515151u;
+      auto evicted_desc = MakeLinearDesc(
+          base + 0x2f80000, 64 * 64 * sizeof(uint32_t), vk::Format::eR8G8B8A8Unorm,
+          Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D,
+          {64, 64, 1}, 1, 4, 1);
+      const auto evicted_image = texture_cache.FindImage(evicted_desc);
+      Require(name, "evicted image clear",
+              texture_cache.ClearImageFromBuffer(
+                  command, evicted_desc.info.data.address,
+                  evicted_desc.info.data.size, evicted_value),
+              "failed to write the evicted image");
+      TextureCacheTestAccess::ConfigureGarbageCollection(
+          texture_cache, std::array{evicted_image}, 81, 0);
+      std::binary_semaphore parked{0};
+      scheduler.DeferPriorityOperation([&] { parked.acquire(); });
+      texture_cache.RunGarbageCollector();
+      scheduler.Flush();
+      auto *evicted_memory =
+          reinterpret_cast<void *>(evicted_desc.info.data.address);
+      Common::DebugCounters::SetEnabled(true);
+      const auto faults =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
+      std::atomic<bool> stored{false};
+      std::binary_semaphore started{0};
+      std::jthread guest([&] {
+        started.release();
+        std::memcpy(evicted_memory, &guest_value, sizeof(guest_value));
+        stored = true;
+      });
+      started.acquire();
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      const bool store_waited = !stored;
+      parked.release();
+      guest.join();
+      const auto store_faults =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults) - faults;
+      Common::DebugCounters::SetEnabled(false);
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      std::array<uint32_t, 2> landed{};
+      std::memcpy(landed.data(), evicted_memory, sizeof(landed));
+      Require(name, "guest store after an eviction",
+              !TextureCacheTestAccess::Contains(texture_cache, evicted_image) &&
+                  store_waited && store_faults < 16 &&
+                  landed == std::array{guest_value, evicted_value} &&
+                  !TextureCacheTestAccess::WriteBacksPending(texture_cache),
+              "the write-back of an evicted image replaced a later guest store");
+
       constexpr uint64_t tile_alias_offset = 0x2000000;
       constexpr uint64_t tile_alias_size = 0x400000;
       constexpr uint32_t tile_alias_extent = 1024;
