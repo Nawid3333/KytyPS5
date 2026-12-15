@@ -30,6 +30,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <atomic>
 #include <bit>
 #include <fmt/format.h>
@@ -651,6 +652,34 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		                                          resource.skip_degamma);
 		(void)SelectSampledColorView(image->info.pixel_format, desc.view_info.format,
 		                             descriptor.DstSelXYZW());
+	}
+	if (descriptor.Type() == Prospero::ImageType::kCube && !storage) {
+		static std::atomic<uint64_t> lab_cube_total {0};
+		static std::atomic<uint64_t> lab_cube_bad {0};
+		const auto& found = image->info;
+		const bool own = found.extent.width == desc.info.extent.width &&
+		                 found.extent.height == desc.info.extent.height &&
+		                 found.resources.layers == desc.info.resources.layers;
+		const bool cube_ok = !found.IsVolume() && found.samples == 1u &&
+		                     found.extent.width == found.extent.height && found.resources.layers >= 6u;
+		const bool candidate = resource.cube && resource.sample_access_only && !resource.depth_compare &&
+		                       resource.numeric_class == Prospero::TextureNumericClass::Float &&
+		                       resource.conversion_format == Prospero::BufferFormat::kInvalid;
+		const auto total = ++lab_cube_total;
+		const auto bad = cube_ok ? lab_cube_bad.load() : ++lab_cube_bad;
+		if (!cube_ok || !own || std::has_single_bit(total)) {
+			char line[320];
+			std::snprintf(line, sizeof(line),
+			              "[LAB-CUBE] %s %s candidate=%d depth=%d addr=0x%016llx t#=%ux%ux%u base=%u fmt=%u image=%ux%ux%u "
+			              "samples=%u total=%llu bad=%llu\n",
+			              own ? "own" : "container", cube_ok ? "cube-ok" : "cube-bad", candidate ? 1 : 0,
+			              found.IsDepth() ? 1 : 0, static_cast<unsigned long long>(address),
+			              desc.info.extent.width, desc.info.extent.height, desc.info.resources.layers,
+			              static_cast<uint32_t>(descriptor.BaseArray5()), static_cast<uint32_t>(format),
+			              found.extent.width, found.extent.height, found.resources.layers, found.samples,
+			              static_cast<unsigned long long>(total), static_cast<unsigned long long>(bad));
+			Log::WriteToConsoleAndLog(line);
+		}
 	}
 	return {id, nullptr, std::move(desc)};
 }
