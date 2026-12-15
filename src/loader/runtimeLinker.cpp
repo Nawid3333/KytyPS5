@@ -622,6 +622,66 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+static void LabPrintVectorState(void* native_context) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	auto* native = static_cast<CONTEXT*>(native_context);
+	if (native == nullptr) {
+		return;
+	}
+	const M128A* upper = nullptr;
+	DWORD64      features = 0;
+	DWORD        size     = 0;
+	if ((native->ContextFlags & CONTEXT_XSTATE) == CONTEXT_XSTATE &&
+	    GetXStateFeaturesMask(native, &features) && (features & XSTATE_MASK_AVX) != 0) {
+		upper = static_cast<const M128A*>(LocateXStateFeature(native, XSTATE_AVX, &size));
+		if (size < 16 * sizeof(M128A)) {
+			upper = nullptr;
+		}
+	}
+	std::printf("[LAB-FAULT] vector registers (high 128 | low 128, %s):\n",
+	            upper != nullptr ? "AVX state present" : "no AVX state, high shown as 0");
+	for (int i = 0; i < 16; i++) {
+		const auto& low  = native->FltSave.XmmRegisters[i];
+		const M128A high = upper != nullptr ? upper[i] : M128A {};
+		std::printf("[LAB-FAULT] ymm%-2d %016" PRIx64 "%016" PRIx64 " | %016" PRIx64 "%016" PRIx64 "\n", i,
+		            static_cast<uint64_t>(high.High), static_cast<uint64_t>(high.Low),
+		            static_cast<uint64_t>(low.High), static_cast<uint64_t>(low.Low));
+	}
+#else
+	(void)native_context;
+#endif
+}
+
+static void LabPrintFaultMemory(const Common::HostException::ExceptionInfo& info) {
+	constexpr uint64_t kBefore = 256;
+	if (IsReadableRange(info.exception_address - kBefore, kBefore)) {
+		const auto* code = reinterpret_cast<const uint8_t*>(info.exception_address - kBefore);
+		std::printf("[LAB-FAULT] code pc-256 .. pc:");
+		for (uint64_t i = 0; i < kBefore; i++) {
+			std::printf("%s%02x", (i % 32 == 0) ? "\n[LAB-FAULT]  " : " ", code[i]);
+		}
+		std::printf("\n");
+	}
+	const struct {
+		const char* name;
+		uint64_t    value;
+	} registers[] = {{"rax", info.rax}, {"rbx", info.rbx}, {"rcx", info.rcx}, {"rdx", info.rdx},
+	                 {"rsi", info.rsi}, {"rdi", info.rdi}, {"rbp", info.rbp}, {"r8", info.r8},
+	                 {"r9", info.r9},   {"r10", info.r10}, {"r11", info.r11}, {"r12", info.r12},
+	                 {"r13", info.r13}, {"r14", info.r14}, {"r15", info.r15}};
+	for (const auto& reg: registers) {
+		if (reg.value < 0x10000 || !IsReadableRange(reg.value, 64)) {
+			continue;
+		}
+		const auto* bytes = reinterpret_cast<const uint8_t*>(reg.value);
+		std::printf("[LAB-FAULT] [%s=%016" PRIx64 "]", reg.name, reg.value);
+		for (int i = 0; i < 64; i++) {
+			std::printf("%s%02x", (i % 32 == 0) ? "\n[LAB-FAULT]  " : " ", bytes[i]);
+		}
+		std::printf("\n");
+	}
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -694,6 +754,8 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			}
 			std::printf("\n");
 		}
+		LabPrintVectorState(info->native_context);
+		LabPrintFaultMemory(*info);
 		std::fflush(stdout);
 	}
 	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
