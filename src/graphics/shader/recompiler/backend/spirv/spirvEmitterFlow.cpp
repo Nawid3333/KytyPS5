@@ -1,5 +1,6 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include "common/fidelityCensus.h"
 #include "common/logging/log.h"
 
 #include <algorithm>
@@ -296,6 +297,7 @@ uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo
 	auto&      state          = ctx.state;
 	const bool integer_output = vector_type != TypeF32Vector(state, 4);
 	if (exp.compr && !integer_output) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::ComprExport);
 		auto unpack = GLSLstd450UnpackHalf2x16;
 		switch (MrtOutputMode(state, exp)) {
 			case 5: unpack = GLSLstd450UnpackUnorm2x16; break;

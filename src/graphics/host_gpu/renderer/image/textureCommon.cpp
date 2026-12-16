@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 
 #include "common/assert.h"
+#include "common/fidelityCensus.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -72,6 +73,7 @@ RenderTargetFormatInfo TextureGetRenderTargetFormat(const GraphicContext&   grap
                                                     Prospero::ChannelOrder  order) {
 	// A host without 4_4_4_4 render targets gets 5_5_5_1: the same size, 1 bit for component 3.
 	if (layout == Prospero::ChannelLayout::k4_4_4_4 && !graphics.r4g4b4a4_render_targets) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::Rt4444As5551);
 		static std::atomic_bool warned = false;
 		if (!warned.exchange(true, std::memory_order_relaxed)) {
 			Log::WriteToConsoleAndLog("Warning: rendering 4_4_4_4 targets as 5_5_5_1.\n");
