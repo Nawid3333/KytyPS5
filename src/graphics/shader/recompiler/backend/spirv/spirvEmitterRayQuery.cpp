@@ -1,3 +1,4 @@
+#include "common/fidelityCensus.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
@@ -55,6 +56,7 @@ void EmitRayQueryInitialize(ValueEmitContext& ctx, const IR::Inst& inst) {
 		for (uint32_t i = 0; i < ray.size(); ++i) {
 			ray[i] = Unary(s, spv::OpBitcast, f, ctx.Arg(inst, i));
 		}
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::BvhHostTrace);
 		auto traced = Binary(s, spv::OpFOrdGreaterThanEqual, b, ray[6], zero);
 		for (uint32_t i = 0; i < 6; ++i) {
 			const auto finite = Binary(s, spv::OpFOrdLessThan, b, EmitFAbsValue(s, ray[i]),
