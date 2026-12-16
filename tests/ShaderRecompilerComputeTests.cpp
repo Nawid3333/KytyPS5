@@ -50334,6 +50334,8 @@ GraphicsCase GraphicsDppQuadPermReadsHelperLanes() {
   code.push_back(EncodeSop1(0x0a, 126, 126));
   code.push_back(EncodeVintrp(0x00, 2, 0, 0, 0));
   code.push_back(EncodeVintrp(0x01, 2, 0, 0, 1));
+  code.push_back(EncodeVop1(0x0c, 2, Vgpr(2)));
+  code.push_back(EncodeVop1(0x05, 2, Vgpr(2)));
   code.push_back(EncodeVop1(0x01, 3, DppOperand));
   code.push_back(EncodeVop1Dpp(2, QuadLane0) | BoundCtrl);
   code.push_back(EncodeVop2(0x04, 4, DppOperand, 3));
@@ -50347,12 +50349,14 @@ GraphicsCase GraphicsDppQuadPermReadsHelperLanes() {
   test.fragment_code = std::move(code);
   CoverOnePixelOfQuad(&test);
   test.vertices[2] = 0x00000000u;
-  test.vertices[8] = 0x40400000u;
+  test.vertices[8] = 0x41400000u;
   test.vertices[14] = 0x00000000u;
+  test.gds_initial.clear();
   test.profile = &FragmentQuadProfile;
-  test.expected_pixel = {0, 0, 0, 0, 0xbf000000u, 0x3f800000u, 0xbf000000u, 0x3f800000u};
-  test.opcodes = {O::S_WQM_B64, O::V_INTERP_P1_F32, O::V_INTERP_P2_F32, O::V_MOV_B32,
-                  O::V_SUB_F32, O::EXP, O::S_ENDPGM};
+  test.expected_pixel = {0, 0, 0, 0, 0xc0000000u, 0x40800000u, 0xc0000000u, 0x40800000u};
+  test.opcodes = {O::S_WQM_B64,         O::V_INTERP_P1_F32, O::V_INTERP_P2_F32,
+                  O::V_CVT_RPI_I32_F32, O::V_CVT_F32_I32,   O::V_MOV_B32,
+                  O::V_SUB_F32,         O::EXP,             O::S_ENDPGM};
   return test;
 }
 
