@@ -19,6 +19,7 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/Tessellation.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
+#include "graphics/shader/labCaptureFields.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "kernel/memory.h"
 #include "loader/systemContent.h"
@@ -115,6 +116,42 @@ bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) 
 	// Image synchronization belongs to formatted buffer bindings, not these reads.
 	return !values.empty() &&
 	       Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
+}
+
+void LabDumpBytes(std::span<const uint8_t> bytes, const std::string& name) {
+	const auto path = Config::GetShaderLogFolder() / name;
+	Common::File::CreateDirectories(path.parent_path());
+	Common::File file(path);
+	if (!file.IsInvalid()) {
+		file.Write(bytes.data(), static_cast<uint32_t>(bytes.size()));
+	}
+}
+
+template <typename InputInfo>
+void LabDumpCompileOptions(const ShaderRecompiler::CompileOptions& options, const InputInfo& input,
+                           std::span<const uint32_t> user_data, std::span<const uint32_t> back_code,
+                           uint64_t hash, const std::string& name) {
+	if (!Config::GraphicsDebugDumpEnabled()) {
+		return;
+	}
+	auto stage          = static_cast<uint32_t>(options.stage);
+	auto wave_size      = options.wave_size;
+	auto user_data_base = options.user_data_base;
+	std::vector<uint32_t> user_data_words(user_data.begin(), user_data.end());
+	std::vector<uint32_t> back_code_words(back_code.begin(), back_code.end());
+	LabCapture::FieldWriter header {.defaults = nullptr};
+	LabCapture::Visit(header, "stage", stage);
+	LabCapture::Visit(header, "wave_size", wave_size);
+	LabCapture::Visit(header, "user_data_base", user_data_base);
+	LabCapture::Visit(header, "hash", hash);
+	LabCapture::Visit(header, "user_data", user_data_words);
+	LabCapture::Visit(header, "back_code", back_code_words);
+	std::string text = "KLOP 2\n";
+	for (const auto& [key, value]: header.collected) {
+		text += key + "=" + value + "\n";
+	}
+	text += LabCapture::WriteFields("info", input);
+	LabDumpBytes({reinterpret_cast<const uint8_t*>(text.data()), text.size()}, name);
 }
 
 void DumpShader(std::span<const uint32_t> words, const std::string& name) {
@@ -255,6 +292,13 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
+	if (Config::GraphicsDebugDumpEnabled()) {
+		const auto spec = fmt::format("KLSP 3\npush_data.begin={}\npush_data.end={}\n", push_data.begin, push_data.end) +
+		                  LabCapture::WriteFields("profile", profile) +
+		                  LabCapture::WriteFields("spec", program.specialization);
+		LabDumpBytes({reinterpret_cast<const uint8_t*>(spec.data()), spec.size()},
+		             fmt::format("{}_{:016x}_{:016x}.spec", stage, key.hash, id));
+	}
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
 	auto& module = program.modules.emplace_back(ShaderModule {
 	    .id             = id,
@@ -354,6 +398,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if (entry == m_program_cache.end()) {
 		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
 		                                    ShaderRecompiler::StageName(options.stage), params.hash));
+		LabDumpCompileOptions(options, input_info, user_data, params.back_code, params.hash,
+		                      fmt::format("original/{}_{:016x}.opts",
+		                                  ShaderRecompiler::StageName(options.stage), params.hash));
 		source = ShaderRecompiler::PrepareShaderSource(params.code, options);
 		if (source.unsupported_call_pc != UINT32_MAX) {
 			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
@@ -393,8 +440,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			return bind(*module);
 		}
 	}
-	return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
-	                          push_data));
+	auto& module = CompileModule(entry->second, entry->first, options, std::move(translated), push_data);
+	LabDumpCompileOptions(options, input_info, user_data, params.back_code, params.hash,
+	                      fmt::format("{}_{:016x}_{:016x}.opts", ShaderRecompiler::StageName(options.stage),
+	                                  params.hash, module.id));
+	return bind(module);
 }
 
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
