@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/fidelityCensus.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -98,6 +99,7 @@ static float ConvertPolygonOffsetConstantFactor(float guest_factor, const HW::Po
 		default:
 			// A fixed-point guest bias cannot be represented exactly by a floating-point host
 			// attachment without VK_EXT_depth_bias_control.
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::DepthBiasApprox);
 			return guest_factor;
 	}
 	return std::ldexp(guest_factor, host_depth_bits + offset.neg_num_db_bits);
@@ -390,6 +392,11 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 	dynamic_state.SetDepthBiasEnabled(depth_bias_enable);
 	if (depth_bias_enable) {
 		// Vulkan has one bias for both faces. Prefer a visible front face when both are enabled.
+		if (use_front && use_back &&
+		    (poly_offset.front_offset != poly_offset.back_offset ||
+		     poly_offset.front_scale != poly_offset.back_scale)) {
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::DepthBiasApprox);
+		}
 		const float guest_constant_factor =
 		    use_front ? poly_offset.front_offset : poly_offset.back_offset;
 		const float constant_factor = ConvertPolygonOffsetConstantFactor(
@@ -876,6 +883,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		if (targets.depth.image_id && targets.depth.desc.info.samples != raster) {
 			targets.depth = {};
 		}
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::AttachmentDropped);
 		static std::atomic_bool logged = false;
 		if (!logged.exchange(true, std::memory_order_relaxed)) {
 			Log::WriteToConsoleAndLog(
@@ -1248,6 +1256,7 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
                                                    const DrawIndirectArgs&      indirect) {
 	if ((indirect.address != 0 || source == DrawOffsetSource::IndirectArgs) &&
 	    ucfg.GetIndexOffset() != 0) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::IndexOffsetDropped);
 		static std::once_flag warning_once;
 		std::call_once(warning_once, [&] {
 			Log::WriteToConsoleAndLog(fmt::format(
@@ -1433,6 +1442,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	if (rect_list && state.vertex_info[0].buffers_num == 0 &&
 	    state.vertex_info[0].stage.module->info.param_export_mask == 0 &&
 	    state.ps_input_info.input_num != 0) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::RectListSkipped);
 		if (graphics_debug_dump_enabled()) {
 			LOGF("DrawIndexAuto: skipping rect-list draw with no VS param exports and PS inputs: "
 			     "ps_inputs=%u ps=0x%016" PRIx64 " es=0x%016" PRIx64 " gs=0x%016" PRIx64 "\n",
