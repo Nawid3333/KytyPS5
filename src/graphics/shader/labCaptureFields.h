@@ -273,6 +273,7 @@ template <typename F> void Visit(F& f, const std::string& n, Profile& v) {
 	LAB_FIELD(r8g8_srgb_views);
 	LAB_FIELD(relaxed_float);
 	LAB_FIELD(ray_query);
+	LAB_FIELD(fragment_quad_operations);
 }
 
 #undef LAB_FIELD
