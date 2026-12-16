@@ -28,6 +28,7 @@ enum class Path : uint8_t {
 	EqaaAsMsaa,
 	IndexOffsetDropped,
 	PssrLinear,
+	DppQuadRead,
 	Count
 };
 

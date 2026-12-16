@@ -128,6 +128,7 @@ bool QuadPermReadsHelpers(const EmitterState& state, const IR::DppMoveFlags& fla
 
 uint32_t EmitQuadPermRead(EmitterState& state, uint32_t value, uint32_t type, uint32_t control) {
 	constexpr uint32_t QuadLanes = 4;
+	Common::FidelityCensus::Note(Common::FidelityCensus::Path::DppQuadRead);
 	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
 	uint32_t source = 0;
 	uint32_t result = 0;
