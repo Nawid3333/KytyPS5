@@ -5,6 +5,7 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "libs/hangReport.h"
 #include "loader/timer.h" // IWYU pragma: keep
 
 #include <fmt/format.h>
@@ -33,6 +34,7 @@
 
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define PRINT_NAME()                                                                               \
+	Libs::HangReport::NoteCall(g_library, __func__);                                               \
 	if (PRINT_NAME_ENABLED) {                                                                      \
 		Libs::PrintName(g_library, g_module, __func__);                                              \
 	}

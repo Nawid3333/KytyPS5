@@ -21,6 +21,7 @@
 #include "libs/agc.h"
 #include "libs/audio.h"
 #include "libs/controller.h"
+#include "libs/hangReport.h"
 #include "libs/libs.h"
 #include "libs/network.h"
 #include "loader/additionalContent.h"
@@ -178,6 +179,7 @@ void Run(const RunOptions& options) {
 	EXIT_NOT_IMPLEMENTED(ok != 0);
 	ok = at_quick_exit(Common::FidelityCensus::Summary);
 	EXIT_NOT_IMPLEMENTED(ok != 0);
+	Libs::HangReport::Start();
 
 	// /hostapp mounts the same folder writable.
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0", true);
