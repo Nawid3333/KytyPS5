@@ -75,6 +75,32 @@ inline void NoteGpuWait(int queue, GpuWaitKind kind, uint64_t address, uint64_t 
 	wait.checks.store(wait.checks.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
+enum class GpuWriteKind : uint32_t { None, WriteData, ReleaseMem, ReleaseMemDropped };
+
+struct GpuWrite {
+	std::atomic<GpuWriteKind> kind {GpuWriteKind::None};
+	std::atomic<int>          queue {0};
+	std::atomic<uint64_t>     address {0};
+	std::atomic<uint64_t>     value {0};
+	std::atomic<uint32_t>     interrupt_selector {0};
+};
+
+inline constexpr size_t      GPU_WRITE_RING = 512;
+inline GpuWrite              g_gpu_writes[GPU_WRITE_RING];
+inline std::atomic<uint64_t> g_gpu_write_count {0};
+
+inline void NoteGpuWrite(int queue, GpuWriteKind kind, uint64_t address, uint64_t value,
+                         uint32_t interrupt_selector) {
+	const auto count = g_gpu_write_count.load(std::memory_order_relaxed);
+	auto&      write = g_gpu_writes[count % GPU_WRITE_RING];
+	write.kind.store(kind, std::memory_order_relaxed);
+	write.queue.store(queue, std::memory_order_relaxed);
+	write.address.store(address, std::memory_order_relaxed);
+	write.value.store(value, std::memory_order_relaxed);
+	write.interrupt_selector.store(interrupt_selector, std::memory_order_relaxed);
+	g_gpu_write_count.store(count + 1, std::memory_order_release);
+}
+
 void Start();
 
 } // namespace Libs::HangReport
