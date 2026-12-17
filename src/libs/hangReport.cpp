@@ -18,10 +18,7 @@ namespace {
 constexpr int64_t STALL_SECONDS  = 5;
 constexpr int64_t RECENT_SECONDS = 30;
 
-std::mutex             g_mutex;
-std::vector<CallSlot*> g_slots;
-std::atomic<uint64_t>  g_flips {0};
-std::atomic_bool       g_started {false};
+std::atomic_bool g_started {false};
 
 struct Seen {
 	uint64_t calls       = 0;
@@ -89,25 +86,18 @@ void Watch() {
 	}
 }
 
-} // namespace
-
-void RegisterThread() {
-	auto* slot      = new CallSlot;
+void IdentifyThread(CallSlot* slot) {
 	slot->thread_id = Common::Thread::GetThreadIdUnique();
-	g_slot          = slot;
 	if (auto self = LibKernel::PthreadSelfOrNull(); self != nullptr) {
 		LibKernel::PthreadGetname(self, slot->name);
 	}
-	std::lock_guard lock(g_mutex);
-	g_slots.push_back(slot);
 }
 
-void NoteFlip() {
-	g_flips.fetch_add(1, std::memory_order_relaxed);
-}
+} // namespace
 
 void Start() {
 	if (!g_started.exchange(true)) {
+		g_identify.store(IdentifyThread, std::memory_order_release);
 		std::thread(Watch).detach();
 	}
 }
