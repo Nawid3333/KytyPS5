@@ -4081,8 +4081,8 @@ public:
             graphics_interrupt_wait == 0 && interrupt_count == 1 &&
                 interrupt_event.ident == 0 && interrupt_event.data == 0 &&
                 interrupt_event.udata == &graphics_interrupt_udata &&
-                graphics_interrupt_label == 0xa5a5a5a5u,
-            "graphics kOnly interrupt was misrouted or wrote its label");
+                graphics_interrupt_label == 0x11223344u,
+            "graphics kOnly interrupt was misrouted or dropped its label");
 
     uint32_t compute_interrupt_label = 0x5a5a5a5au;
     auto compute_interrupt_commands = make_interrupt_packet(

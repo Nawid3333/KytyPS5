@@ -946,9 +946,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// QueuedInterrupt: kNone, kOnly, kAfterWriteConfirm, kDataAfterWriteConfirm, kSendIntCtx.
 	EXIT_NOT_IMPLEMENTED(interrupt_selector > 4);
 	const bool interrupt = (interrupt_selector != 0 && interrupt_selector != 3);
-	// kSendIntCtx has no label, and kOnly writes none on graphics queues.
-	const bool label_dropped = interrupt_selector == 4 ||
-	                           (interrupt_selector == 1 && !IsAsyncComputeQueue());
+	// kSendIntCtx has no label.
+	const bool label_dropped = interrupt_selector == 4;
 	if (address != nullptr && data_sel != 0) {
 		Libs::HangReport::NoteGpuWrite(
 		    m_interrupt_event_id,
