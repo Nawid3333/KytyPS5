@@ -29,6 +29,7 @@ thread_local uint64_t         g_hash  = 0;
 std::mutex                                                     g_mutex;
 std::set<std::pair<uint8_t, std::string>>                      g_seen;
 std::array<std::atomic_bool, static_cast<size_t>(Path::Count)> g_seen_unscoped {};
+std::atomic_bool                                               g_summary_written {false};
 
 } // namespace
 
@@ -60,6 +61,23 @@ void Note(Path path) {
 		}
 	}
 	Log::WriteToConsoleAndLog(fmt::format("[FIDELITY] path={} shader={}\n", Name(path), shader));
+}
+
+void Summary() {
+	if (g_summary_written.exchange(true)) {
+		return;
+	}
+	size_t            pairs = 0;
+	std::set<uint8_t> paths;
+	{
+		std::lock_guard lock(g_mutex);
+		pairs = g_seen.size();
+		for (const auto& seen: g_seen) {
+			paths.insert(seen.first);
+		}
+	}
+	Log::WriteToConsoleAndLog(
+	    fmt::format("[FIDELITY] summary paths={} pairs={}\n", paths.size(), pairs));
 }
 
 } // namespace Common::FidelityCensus
