@@ -269,6 +269,9 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		Libs::HangReport::NoteGpuWait(m_interrupt_event_id, Libs::HangReport::GpuWaitKind::RegMem,
 		                              reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(*addr),
 		                              static_cast<uint64_t>(ref), static_cast<uint64_t>(mask), func);
+		Libs::HangReport::NoteGpuWaitModified(m_interrupt_event_id,
+		                                      m_renderer.GetBufferCache().IsRegionGpuModified(
+		                                          reinterpret_cast<uint64_t>(addr), sizeof(T)));
 		SuspendPm4();
 	}
 }
@@ -312,8 +315,12 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
-	Libs::HangReport::NoteGpuWrite(m_interrupt_event_id, Libs::HangReport::GpuWriteKind::WriteData,
-	                               dst, dw_num != 0 ? src[0] : 0, 0);
+	const uint64_t written =
+	    write_one_address ? sizeof(uint32_t) : uint64_t {dw_num} * sizeof(uint32_t);
+	Libs::HangReport::NoteGpuWrite(
+	    m_interrupt_event_id, Libs::HangReport::GpuWriteKind::WriteData, dst,
+	    dw_num != 0 ? src[0] : 0, 0,
+	    written != 0 && m_renderer.GetBufferCache().IsRegionGpuModified(dst, written));
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {

@@ -72,6 +72,7 @@ void ReportWrites(uint64_t address) {
 	const auto scanned = total < GPU_WRITE_RING ? total : GPU_WRITE_RING;
 	uint64_t   matches = 0;
 	uint64_t   dropped = 0;
+	uint64_t   modified = 0;
 	for (uint64_t back = 1; back <= scanned; back++) {
 		const auto& write = g_gpu_writes[(total - back) % GPU_WRITE_RING];
 		const auto  to    = write.address.load(std::memory_order_relaxed);
@@ -80,20 +81,24 @@ void ReportWrites(uint64_t address) {
 		}
 		const auto kind = write.kind.load(std::memory_order_relaxed);
 		dropped += kind == GpuWriteKind::ReleaseMemDropped ? 1 : 0;
+		modified += write.gpu_modified.load(std::memory_order_relaxed);
 		if (matches++ == 0) {
 			Log::WriteToConsoleAndLog(
 			    fmt::format("[HANG] gpu label 0x{:016x}: latest write {} of the last {} label "
 			                "writes: {} queue=0x{:02x} "
-			                "addr=0x{:016x} data=0x{:x} int_sel={}\n",
+			                "addr=0x{:016x} data=0x{:x} int_sel={} gpu_modified={}\n",
 			                address, back, scanned, GpuWriteName(kind),
 			                write.queue.load(std::memory_order_relaxed), to,
 			                write.value.load(std::memory_order_relaxed),
-			                write.interrupt_selector.load(std::memory_order_relaxed)));
+			                write.interrupt_selector.load(std::memory_order_relaxed),
+			                write.gpu_modified.load(std::memory_order_relaxed)));
 		}
 	}
-	Log::WriteToConsoleAndLog(fmt::format("[HANG] gpu label 0x{:016x}: {} of the last {} label "
-	                                      "writes ({} in all) touch it, {} dropped\n",
-	                                      address, matches, scanned, total, dropped));
+	Log::WriteToConsoleAndLog(
+	    fmt::format("[HANG] gpu label 0x{:016x}: {} of the last {} label "
+	                "writes ({} in all) touch it, {} dropped, {} into GPU-modified "
+	                "bytes\n",
+	                address, matches, scanned, total, dropped, modified));
 }
 
 void ReportGpu(const uint64_t* checks_at_flip) {
@@ -107,13 +112,14 @@ void ReportGpu(const uint64_t* checks_at_flip) {
 		any = true;
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "[HANG] gpu queue=0x{:02x} waits on {} addr=0x{:016x} value=0x{:x} ref=0x{:x} "
-		    "mask=0x{:x} func={} ({} checks since the last flip)\n",
+		    "mask=0x{:x} func={} gpu_modified={} ({} checks since the last flip)\n",
 		    queue, GpuWaitName(wait.kind.load(std::memory_order_relaxed)),
 		    wait.address.load(std::memory_order_relaxed),
 		    wait.value.load(std::memory_order_relaxed),
 		    wait.reference.load(std::memory_order_relaxed),
 		    wait.mask.load(std::memory_order_relaxed),
-		    wait.function.load(std::memory_order_relaxed), checks - checks_at_flip[queue]));
+		    wait.function.load(std::memory_order_relaxed),
+		    wait.gpu_modified.load(std::memory_order_relaxed), checks - checks_at_flip[queue]));
 		ReportWrites(wait.address.load(std::memory_order_relaxed));
 	}
 	if (!any) {

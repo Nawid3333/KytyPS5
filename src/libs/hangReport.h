@@ -58,6 +58,7 @@ struct GpuWait {
 	std::atomic<uint64_t>    mask {0};
 	std::atomic<uint32_t>    function {0};
 	std::atomic<uint64_t>    checks {0};
+	std::atomic<uint32_t>    gpu_modified {0};
 };
 
 inline constexpr size_t GPU_WAIT_QUEUES = 128;
@@ -75,6 +76,11 @@ inline void NoteGpuWait(int queue, GpuWaitKind kind, uint64_t address, uint64_t 
 	wait.checks.store(wait.checks.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
+inline void NoteGpuWaitModified(int queue, bool gpu_modified) {
+	g_gpu_waits[static_cast<size_t>(queue) % GPU_WAIT_QUEUES].gpu_modified.store(
+	    gpu_modified ? 1u : 0u, std::memory_order_relaxed);
+}
+
 enum class GpuWriteKind : uint32_t { None, WriteData, ReleaseMem, ReleaseMemDropped };
 
 struct GpuWrite {
@@ -83,6 +89,7 @@ struct GpuWrite {
 	std::atomic<uint64_t>     address {0};
 	std::atomic<uint64_t>     value {0};
 	std::atomic<uint32_t>     interrupt_selector {0};
+	std::atomic<uint32_t>     gpu_modified {0};
 };
 
 inline constexpr size_t      GPU_WRITE_RING = 512;
@@ -90,7 +97,7 @@ inline GpuWrite              g_gpu_writes[GPU_WRITE_RING];
 inline std::atomic<uint64_t> g_gpu_write_count {0};
 
 inline void NoteGpuWrite(int queue, GpuWriteKind kind, uint64_t address, uint64_t value,
-                         uint32_t interrupt_selector) {
+                         uint32_t interrupt_selector, bool gpu_modified = false) {
 	const auto count = g_gpu_write_count.load(std::memory_order_relaxed);
 	auto&      write = g_gpu_writes[count % GPU_WRITE_RING];
 	write.kind.store(kind, std::memory_order_relaxed);
@@ -98,6 +105,7 @@ inline void NoteGpuWrite(int queue, GpuWriteKind kind, uint64_t address, uint64_
 	write.address.store(address, std::memory_order_relaxed);
 	write.value.store(value, std::memory_order_relaxed);
 	write.interrupt_selector.store(interrupt_selector, std::memory_order_relaxed);
+	write.gpu_modified.store(gpu_modified ? 1u : 0u, std::memory_order_relaxed);
 	g_gpu_write_count.store(count + 1, std::memory_order_release);
 }
 
