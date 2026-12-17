@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <deque>
 #include <memory>
@@ -146,7 +147,20 @@ void GuestGpu::SuspendPoint() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
 	// Do not hold a queue lock while waiting: asynchronous work may be needed to
 	// process the preceding graphics frame. The first point returns immediately.
-	m_suspend_point_ready.acquire();
+	constexpr auto     kSuspendPointWait   = std::chrono::milliseconds(2000);
+	constexpr uint32_t kTimeoutsLoggedEach = 100;
+	while (m_suspend_points_owed > 0 && m_suspend_point_ready.try_acquire()) {
+		m_suspend_points_owed--;
+	}
+	if (!m_suspend_point_ready.try_acquire_for(kSuspendPointWait)) {
+		m_suspend_points_owed++;
+		const auto timeouts = ++m_suspend_point_timeouts;
+		if (timeouts <= 10 || timeouts % kTimeoutsLoggedEach == 0) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[HANG] suspend point: the previous one is still queued after {} ms, going on ({} times)\n",
+			    kSuspendPointWait.count(), timeouts));
+		}
+	}
 	Submission submission;
 	submission.type = SubmissionType::SuspendPoint;
 	Enqueue(std::move(submission));

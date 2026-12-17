@@ -82,7 +82,9 @@ private:
 	bool                                           m_accepting         = true;
 	bool                                           m_stopping          = false;
 	bool                                           m_shutdown_complete = false;
-	std::binary_semaphore                          m_suspend_point_ready {1};
+	std::counting_semaphore<>                      m_suspend_point_ready {1};
+	std::atomic_uint32_t                           m_suspend_points_owed {0};
+	std::atomic_uint32_t                           m_suspend_point_timeouts {0};
 
 	std::unique_ptr<CommandProcessor>                                m_gfx_cp;
 	std::array<std::unique_ptr<CommandProcessor>, ComputeQueueCount> m_compute_cp;
