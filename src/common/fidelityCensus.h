@@ -49,6 +49,8 @@ private:
 
 void Note(Path path);
 
+void Summary();
+
 } // namespace Common::FidelityCensus
 
 #endif
