@@ -48,6 +48,33 @@ inline void NoteFlip() {
 	g_flips.fetch_add(1, std::memory_order_relaxed);
 }
 
+enum class GpuWaitKind : uint32_t { None, RegMem, Semaphore, Predicate, Rewind };
+
+struct GpuWait {
+	std::atomic<GpuWaitKind> kind {GpuWaitKind::None};
+	std::atomic<uint64_t>    address {0};
+	std::atomic<uint64_t>    value {0};
+	std::atomic<uint64_t>    reference {0};
+	std::atomic<uint64_t>    mask {0};
+	std::atomic<uint32_t>    function {0};
+	std::atomic<uint64_t>    checks {0};
+};
+
+inline constexpr size_t GPU_WAIT_QUEUES = 128;
+inline GpuWait          g_gpu_waits[GPU_WAIT_QUEUES];
+
+inline void NoteGpuWait(int queue, GpuWaitKind kind, uint64_t address, uint64_t value,
+                        uint64_t reference, uint64_t mask, uint32_t function) {
+	auto& wait = g_gpu_waits[static_cast<size_t>(queue) % GPU_WAIT_QUEUES];
+	wait.kind.store(kind, std::memory_order_relaxed);
+	wait.address.store(address, std::memory_order_relaxed);
+	wait.value.store(value, std::memory_order_relaxed);
+	wait.reference.store(reference, std::memory_order_relaxed);
+	wait.mask.store(mask, std::memory_order_relaxed);
+	wait.function.store(function, std::memory_order_relaxed);
+	wait.checks.store(wait.checks.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
 void Start();
 
 } // namespace Libs::HangReport
