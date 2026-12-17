@@ -149,8 +149,15 @@ void GuestGpu::SuspendPoint() {
 	// process the preceding graphics frame. The first point returns immediately.
 	constexpr auto     kSuspendPointWait   = std::chrono::milliseconds(2000);
 	constexpr uint32_t kTimeoutsLoggedEach = 100;
-	while (m_suspend_points_owed > 0 && m_suspend_point_ready.try_acquire()) {
-		m_suspend_points_owed--;
+	for (uint32_t owed = m_suspend_points_owed.load(); owed > 0;) {
+		if (!m_suspend_points_owed.compare_exchange_weak(owed, owed - 1)) {
+			continue;
+		}
+		if (!m_suspend_point_ready.try_acquire()) {
+			m_suspend_points_owed++;
+			break;
+		}
+		owed = m_suspend_points_owed.load();
 	}
 	if (!m_suspend_point_ready.try_acquire_for(kSuspendPointWait)) {
 		m_suspend_points_owed++;
