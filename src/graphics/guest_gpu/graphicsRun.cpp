@@ -312,6 +312,8 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	Libs::HangReport::NoteGpuWrite(m_interrupt_event_id, Libs::HangReport::GpuWriteKind::WriteData,
+	                               dst, dw_num != 0 ? src[0] : 0, 0);
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
@@ -952,8 +954,16 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	EXIT_NOT_IMPLEMENTED(interrupt_selector > 4);
 	const bool interrupt = (interrupt_selector != 0 && interrupt_selector != 3);
 	// kSendIntCtx has no label, and kOnly writes none on graphics queues.
-	if (address == nullptr || interrupt_selector == 4 ||
-	    (interrupt_selector == 1 && !IsAsyncComputeQueue())) {
+	const bool label_dropped = interrupt_selector == 4 ||
+	                           (interrupt_selector == 1 && !IsAsyncComputeQueue());
+	if (address != nullptr && data_sel != 0) {
+		Libs::HangReport::NoteGpuWrite(
+		    m_interrupt_event_id,
+		    label_dropped ? Libs::HangReport::GpuWriteKind::ReleaseMemDropped
+		                  : Libs::HangReport::GpuWriteKind::ReleaseMem,
+		    reinterpret_cast<uint64_t>(address), data, interrupt_selector);
+	}
+	if (address == nullptr || label_dropped) {
 		data_sel = 0;
 	}
 	// A GL2 writeback makes GPU writes CPU-visible even without a signal.
