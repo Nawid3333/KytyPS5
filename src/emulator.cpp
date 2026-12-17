@@ -3,6 +3,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/fidelityCensus.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -171,6 +172,11 @@ void Run(const RunOptions& options) {
 
 	// Guest threads are still running, so skip KytyClose() and only flush emergency state.
 	ok = at_quick_exit(Common::Subsystems::EmergencyShutdownActive);
+	EXIT_NOT_IMPLEMENTED(ok != 0);
+
+	ok = atexit(Common::FidelityCensus::Summary);
+	EXIT_NOT_IMPLEMENTED(ok != 0);
+	ok = at_quick_exit(Common::FidelityCensus::Summary);
 	EXIT_NOT_IMPLEMENTED(ok != 0);
 
 	// /hostapp mounts the same folder writable.
