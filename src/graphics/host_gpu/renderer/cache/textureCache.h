@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/frameCensus.h"
+#include "graphics/host_gpu/renderer/cache/htileExpansion.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/ownershipCensus.h"
 #include "graphics/host_gpu/renderer/cache/resolveStamp.h"
@@ -96,6 +97,13 @@ public:
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
 	[[nodiscard]] bool ClearMeta(uint64_t address);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	// Before a native depth pass writes the depth target `desc`: fills its guest HTile with
+	// expanded tiles (ExpandedHtileWord, BufferCache::FillMetadataMemory) unless it still holds
+	// them since the last time. The console's depth block updates HTile as it rasterizes; native
+	// rendering does not, and a reader of that memory would take its tiles for what the game last
+	// wrote there.
+	void               ExpandHtile(const ImageDesc& desc);
+	[[nodiscard]] bool IsHtileExpanded(uint64_t address, uint64_t size);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
@@ -295,6 +303,7 @@ private:
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+	ExpandedHtiles                                    m_expanded_htiles;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;

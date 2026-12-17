@@ -79,6 +79,10 @@ public:
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
+	// Fills guest memory as FillBuffer does, ordered with the commands recorded before it, for
+	// metadata the emulator writes on its own: it is no command of the guest, so no metadata
+	// clear is derived from its extent.
+	void FillMetadataMemory(uint64_t vaddr, uint64_t size, uint32_t value);
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
 	                bool src_gds);
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
@@ -106,6 +110,8 @@ public:
 	void               RecordPendingWrites(bool address_writes = false);
 
 private:
+	// FillBuffer and FillMetadataMemory past their checks.
+	void FillGuestMemory(uint64_t vaddr, uint64_t size, uint32_t value);
 	struct PublishEntry {
 		uint64_t vaddr      = 0;
 		uint64_t size       = 0;

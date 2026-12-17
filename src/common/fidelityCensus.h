@@ -39,6 +39,7 @@ enum class Path : uint8_t {
 	HtileRead,
 	HtileCopiedOver,
 	HtileSetBeforeDepth,
+	HtileExpanded,  // the HTile of a natively drawn depth target was written as expanded tiles
 	Wave32LaneHalf, // a wave32 graphics program that asks which lane it is on; 64-lane hosts need #2734
 	Count
 };

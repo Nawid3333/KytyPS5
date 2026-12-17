@@ -777,6 +777,28 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 	});
 }
 
+void BufferCache::FillGuestMemory(uint64_t vaddr, uint64_t size, uint32_t value) {
+	if (!IsRegionGpuModified(vaddr, size)) {
+		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
+		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
+		std::fill(destination, destination + size / sizeof(uint32_t), value);
+		return;
+	}
+
+	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
+	dst->Fill(dst_offset, size, value);
+	RecordPendingWrites();
+}
+
+void BufferCache::FillMetadataMemory(uint64_t vaddr, uint64_t size, uint32_t value) {
+	if (vaddr == 0 || (vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 ||
+	    size > UINT64_MAX - vaddr) {
+		EXIT("BufferCache: metadata fill range must be dword aligned\n");
+	}
+	FillGuestMemory(vaddr, size, value);
+}
+
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
 		EXIT("BufferCache: fill range must be dword aligned\n");
@@ -793,17 +815,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	}
 	m_texture_cache.NoteHtileFill(vaddr, size, value);
 	(void)m_texture_cache.ClearMeta(vaddr);
-	if (!IsRegionGpuModified(vaddr, size)) {
-		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
-		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
-		std::fill(destination, destination + size / sizeof(uint32_t), value);
-		return;
-	}
-
-	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
-	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
-	dst->Fill(dst_offset, size, value);
-	RecordPendingWrites();
+	FillGuestMemory(vaddr, size, value);
 }
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
@@ -830,6 +842,8 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	}
 	if (src_memory && dst_memory && !IsRegionGpuModified(dst_vaddr, size) &&
 	    !IsRegionGpuModified(src_vaddr, size) && !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
+		// As FillBuffer: invalidate the destination instead of faulting on each of its pages.
+		(void)m_scheduler.Context().InvalidateMemory(dst_vaddr, size);
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
 		            size);
 		return;

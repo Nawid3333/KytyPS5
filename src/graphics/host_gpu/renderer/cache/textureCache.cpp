@@ -2149,6 +2149,7 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
+	m_expanded_htiles.Forget(address, size);
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
 		const bool starts_here = image.info.data.address == address;
 		bool       block_piece = false;
@@ -2249,6 +2250,8 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+	// A store that faulted on a page writes the rest of it without another fault.
+	m_expanded_htiles.Forget(page_begin, page_end - page_begin);
 	Common::SmallVector<ImageId, 8> image_ids;
 	ForEachImageInRegion(page_begin, page_end - page_begin,
 	                     [&](ImageId id, Image&) { image_ids.push_back(id); });
@@ -2329,6 +2332,8 @@ bool TextureCache::ClearMeta(uint64_t address) {
 		return false;
 	}
 	found->second.clear_mask.set();
+	// A consumed clear leaves the memory untouched: the next native depth pass writes it again.
+	m_expanded_htiles.Forget(address, 1);
 	return true;
 }
 
@@ -2339,7 +2344,42 @@ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 		return false;
 	}
 	found->second.clear_mask.set(slice, is_clear);
+	if (is_clear) {
+		m_expanded_htiles.Forget(address, 1);
+	}
 	return true;
+}
+
+bool TextureCache::IsHtileExpanded(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	return m_expanded_htiles.Covers(address, size);
+}
+
+void TextureCache::ExpandHtile(const ImageDesc& desc) {
+	const auto& metadata = desc.info.metadata;
+	const auto  range    = metadata.range;
+	if (metadata.kind != ImageMetadataKind::Htile || !range.Valid() ||
+	    ((range.address | range.size) & 3u) != 0) {
+		return;
+	}
+	{
+		std::scoped_lock lock {m_lock};
+		if (m_expanded_htiles.Covers(range.address, range.size)) {
+			return;
+		}
+	}
+	// Partially resident HTile stays as it is: its holes read zero and drop writes.
+	if (!LibKernel::Memory::IsBacked(range.address, range.size)) {
+		return;
+	}
+	// The fill forgets every expanded range it overlaps (InvalidateMemory, or the GPU write
+	// hooks while GPU writes are pending there), this one too.
+	m_buffer_cache.FillMetadataMemory(range.address, range.size,
+	                                  ExpandedHtileWord(metadata.stencil_compressed));
+	HtileExpansion::Add(range.size);
+	Common::FidelityCensus::Note(Common::FidelityCensus::Path::HtileExpanded);
+	std::scoped_lock lock {m_lock};
+	m_expanded_htiles.Note(range.address, range.size);
 }
 
 bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
@@ -2382,6 +2422,7 @@ bool TextureCache::CensusGpuModifiedImage(uint64_t address, uint64_t size, Image
 
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
+	m_expanded_htiles.Forget(address, size);
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
 	Common::SmallVector<ImageId, 16> deleted_images;
