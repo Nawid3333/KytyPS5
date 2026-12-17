@@ -1215,6 +1215,20 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage)) {
 		shader_write_stages |= vk::PipelineStageFlagBits::eFragmentShader;
 	}
+	if (state.ps_active && !state.ps_input_info.ps_early_z &&
+	    (state.ps_input_info.ps_z_order & 1u) != 0) {
+		const auto& ps_module = *state.ps_input_info.stage.module;
+		const bool  ps_storage_writes =
+		    HasShaderBufferWrites(state.ps_input_info.stage) ||
+		    std::ranges::any_of(ps_module.info.info.images, [](const auto& image) {
+			    return image.written &&
+			           image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
+		    });
+		if (ps_storage_writes) {
+			const Common::FidelityCensus::Scope census("PS", ps_module.info.shader_hash);
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::LateZStorage);
+		}
+	}
 	if (shader_write_stages) {
 		// As for dispatches, buffer writes wait for earlier accesses to the memory.
 		buffer.EndRendering();

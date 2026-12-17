@@ -20,7 +20,7 @@ constexpr std::array<std::string_view, static_cast<size_t>(Path::Count)> NAMES {
     "native-min-max",    "border-table-black",    "lod-bias-clamped",   "minmax-dropped",
     "rt-4444-as-5551",   "depth-bias-approx",     "blend-disabled",     "draw-dropped",
     "rectlist-skipped",  "attachment-dropped",    "eqaa-as-msaa",       "indx-offset-dropped",
-    "pssr-linear",       "lod-stats-placeholder",
+    "pssr-linear",       "lod-stats-placeholder", "late-z-storage",
 };
 
 thread_local std::string_view g_stage = "none";
