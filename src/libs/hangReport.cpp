@@ -38,9 +38,9 @@ void Report(const std::vector<CallSlot*>& slots, const std::vector<Seen>& seen, 
 		const auto* slot     = slots[index];
 		const auto* library  = slot->library.load(std::memory_order_relaxed);
 		const auto* function = slot->function.load(std::memory_order_relaxed);
-		const auto state = seen[index].last_active <= stall_start
-		                       ? fmt::format("no HLE call for {} s", tick - seen[index].last_active)
-		                       : std::string("still calling");
+		const auto  state    = seen[index].last_active <= stall_start
+		                           ? fmt::format("no HLE call for {} s", tick - seen[index].last_active)
+		                           : std::string("still calling");
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "[HANG] thread={} name={} last={}::{} {}\n", slot->thread_id,
 		    slot->name[0] != '\0' ? slot->name : "-", library != nullptr ? library : "-",
@@ -56,6 +56,44 @@ const char* GpuWaitName(GpuWaitKind kind) {
 		case GpuWaitKind::Rewind: return "rewind";
 		default: return "none";
 	}
+}
+
+const char* GpuWriteName(GpuWriteKind kind) {
+	switch (kind) {
+		case GpuWriteKind::WriteData: return "write_data";
+		case GpuWriteKind::ReleaseMem: return "release_mem";
+		case GpuWriteKind::ReleaseMemDropped: return "release_mem DROPPED";
+		default: return "none";
+	}
+}
+
+void ReportWrites(uint64_t address) {
+	const auto total   = g_gpu_write_count.load(std::memory_order_acquire);
+	const auto scanned = total < GPU_WRITE_RING ? total : GPU_WRITE_RING;
+	uint64_t   matches = 0;
+	uint64_t   dropped = 0;
+	for (uint64_t back = 1; back <= scanned; back++) {
+		const auto& write = g_gpu_writes[(total - back) % GPU_WRITE_RING];
+		const auto  to    = write.address.load(std::memory_order_relaxed);
+		if (to + 8 <= address || to >= address + 8) {
+			continue;
+		}
+		const auto kind = write.kind.load(std::memory_order_relaxed);
+		dropped += kind == GpuWriteKind::ReleaseMemDropped ? 1 : 0;
+		if (matches++ == 0) {
+			Log::WriteToConsoleAndLog(
+			    fmt::format("[HANG] gpu label 0x{:016x}: latest write {} of the last {} label "
+			                "writes: {} queue=0x{:02x} "
+			                "addr=0x{:016x} data=0x{:x} int_sel={}\n",
+			                address, back, scanned, GpuWriteName(kind),
+			                write.queue.load(std::memory_order_relaxed), to,
+			                write.value.load(std::memory_order_relaxed),
+			                write.interrupt_selector.load(std::memory_order_relaxed)));
+		}
+	}
+	Log::WriteToConsoleAndLog(fmt::format("[HANG] gpu label 0x{:016x}: {} of the last {} label "
+	                                      "writes ({} in all) touch it, {} dropped\n",
+	                                      address, matches, scanned, total, dropped));
 }
 
 void ReportGpu(const uint64_t* checks_at_flip) {
@@ -76,6 +114,7 @@ void ReportGpu(const uint64_t* checks_at_flip) {
 		    wait.reference.load(std::memory_order_relaxed),
 		    wait.mask.load(std::memory_order_relaxed),
 		    wait.function.load(std::memory_order_relaxed), checks - checks_at_flip[queue]));
+		ReportWrites(wait.address.load(std::memory_order_relaxed));
 	}
 	if (!any) {
 		Log::WriteToConsoleAndLog("[HANG] gpu: no queue retried a wait since the last flip\n");
