@@ -3,6 +3,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <vector>
 
 namespace Libs::HangReport {
 
@@ -14,9 +16,23 @@ struct CallSlot {
 	char                     name[32]  = {};
 };
 
-inline thread_local CallSlot* g_slot = nullptr;
+using Identify = void (*)(CallSlot* slot);
 
-void RegisterThread();
+inline thread_local CallSlot* g_slot = nullptr;
+inline std::mutex             g_mutex;
+inline std::vector<CallSlot*> g_slots;
+inline std::atomic<uint64_t>  g_flips {0};
+inline std::atomic<Identify>  g_identify {nullptr};
+
+inline void RegisterThread() {
+	auto* slot = new CallSlot;
+	g_slot     = slot;
+	if (auto identify = g_identify.load(std::memory_order_acquire); identify != nullptr) {
+		identify(slot);
+	}
+	std::lock_guard lock(g_mutex);
+	g_slots.push_back(slot);
+}
 
 inline void NoteCall(const char* library, const char* function) {
 	if (g_slot == nullptr) {
@@ -28,7 +44,9 @@ inline void NoteCall(const char* library, const char* function) {
 	                    std::memory_order_relaxed);
 }
 
-void NoteFlip();
+inline void NoteFlip() {
+	g_flips.fetch_add(1, std::memory_order_relaxed);
+}
 
 void Start();
 
