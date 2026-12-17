@@ -19,6 +19,7 @@
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
+#include "libs/hangReport.h"
 
 #include <algorithm>
 #include <array>
@@ -236,6 +237,8 @@ void CommandProcessor::BufferWait() {
 
 void CommandProcessor::WaitForRewind(bool valid) {
 	if (!valid) {
+		Libs::HangReport::NoteGpuWait(m_interrupt_event_id, Libs::HangReport::GpuWaitKind::Rewind, 0,
+		                              0, 0, 0, 0);
 		SuspendPm4();
 	}
 }
@@ -263,6 +266,9 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	}
 
 	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+		Libs::HangReport::NoteGpuWait(m_interrupt_event_id, Libs::HangReport::GpuWaitKind::RegMem,
+		                              reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(*addr),
+		                              static_cast<uint64_t>(ref), static_cast<uint64_t>(mask), func);
 		SuspendPm4();
 	}
 }
@@ -276,6 +282,8 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	if (signal) {
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
+		Libs::HangReport::NoteGpuWait(m_interrupt_event_id, Libs::HangReport::GpuWaitKind::Semaphore,
+		                              reinterpret_cast<uint64_t>(counter), 0, 1, ~0ull, 5);
 		SuspendPm4();
 	} else {
 		(*counter)--;
@@ -711,6 +719,10 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 				const auto end   = results[db * 2u + 1u];
 				if ((begin & end & ready_bit) == 0) {
 					if (wait_op == 0) {
+						Libs::HangReport::NoteGpuWait(
+						    m_interrupt_event_id, Libs::HangReport::GpuWaitKind::Predicate,
+						    reinterpret_cast<uint64_t>(&results[db * 2u]), begin & end, ready_bit,
+						    ready_bit, 0);
 						SuspendPm4();
 					} else {
 						m_predicate_skip = false;
