@@ -29,6 +29,7 @@ enum class Path : uint8_t {
 	IndexOffsetDropped,
 	PssrLinear,
 	LodStatsPlaceholder,
+	LateZStorage,
 	Count
 };
 
