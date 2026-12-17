@@ -48,11 +48,46 @@ void Report(const std::vector<CallSlot*>& slots, const std::vector<Seen>& seen, 
 	}
 }
 
+const char* GpuWaitName(GpuWaitKind kind) {
+	switch (kind) {
+		case GpuWaitKind::RegMem: return "wait_reg_mem";
+		case GpuWaitKind::Semaphore: return "mem_semaphore";
+		case GpuWaitKind::Predicate: return "occlusion_predicate";
+		case GpuWaitKind::Rewind: return "rewind";
+		default: return "none";
+	}
+}
+
+void ReportGpu(const uint64_t* checks_at_flip) {
+	bool any = false;
+	for (size_t queue = 0; queue < GPU_WAIT_QUEUES; queue++) {
+		const auto& wait   = g_gpu_waits[queue];
+		const auto  checks = wait.checks.load(std::memory_order_relaxed);
+		if (checks == checks_at_flip[queue]) {
+			continue;
+		}
+		any = true;
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[HANG] gpu queue=0x{:02x} waits on {} addr=0x{:016x} value=0x{:x} ref=0x{:x} "
+		    "mask=0x{:x} func={} ({} checks since the last flip)\n",
+		    queue, GpuWaitName(wait.kind.load(std::memory_order_relaxed)),
+		    wait.address.load(std::memory_order_relaxed),
+		    wait.value.load(std::memory_order_relaxed),
+		    wait.reference.load(std::memory_order_relaxed),
+		    wait.mask.load(std::memory_order_relaxed),
+		    wait.function.load(std::memory_order_relaxed), checks - checks_at_flip[queue]));
+	}
+	if (!any) {
+		Log::WriteToConsoleAndLog("[HANG] gpu: no queue retried a wait since the last flip\n");
+	}
+}
+
 void Watch() {
 	std::vector<Seen> seen;
-	uint64_t          last_flips  = 0;
-	int64_t           stall_start = 0;
-	bool              reported    = false;
+	uint64_t          checks_at_flip[GPU_WAIT_QUEUES] = {};
+	uint64_t          last_flips                      = 0;
+	int64_t           stall_start                     = 0;
+	bool              reported                        = false;
 	for (int64_t tick = 1;; tick++) {
 		std::this_thread::sleep_for(std::chrono::seconds(1));
 		std::vector<CallSlot*> slots;
@@ -77,10 +112,14 @@ void Watch() {
 			last_flips  = flips;
 			stall_start = tick;
 			reported    = false;
+			for (size_t queue = 0; queue < GPU_WAIT_QUEUES; queue++) {
+				checks_at_flip[queue] = g_gpu_waits[queue].checks.load(std::memory_order_relaxed);
+			}
 			continue;
 		}
 		if (!reported && flips != 0 && tick - stall_start >= STALL_SECONDS) {
 			Report(slots, seen, tick, stall_start, flips);
+			ReportGpu(checks_at_flip);
 			reported = true;
 		}
 	}
