@@ -30,6 +30,7 @@ enum class Path : uint8_t {
 	PssrLinear,
 	LodStatsPlaceholder,
 	LateZStorage,
+	MeshRestartIgnored,
 	Count
 };
 
