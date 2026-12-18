@@ -21,7 +21,7 @@ constexpr std::array<std::string_view, static_cast<size_t>(Path::Count)> NAMES {
     "rt-4444-as-5551",   "depth-bias-approx",     "blend-disabled",     "draw-dropped",
     "rectlist-skipped",  "attachment-dropped",    "eqaa-as-msaa",       "indx-offset-dropped",
     "pssr-linear",       "lod-stats-placeholder", "late-z-storage",
-    "mesh-restart-ignored",
+    "mesh-restart-ignored", "struct-offset-past-stride",
 };
 
 thread_local std::string_view g_stage = "none";

@@ -253,6 +253,21 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
+	for (uint32_t i = 0; i < program.specialization.buffers.size() && i < program.resources.buffers.size(); ++i) {
+		const auto packed = program.specialization.buffers[i].packed_stride;
+		const auto stride = packed & 0x3fffu;
+		if (stride == 0u || (packed & (1u << 14u)) != 0u ||
+		    ((program.resources.buffers[i].dwords[3] >> 28u) & 3u) != 0u) {
+			continue;
+		}
+		if (std::ranges::any_of(program.resource_plan.memory_info, [&](const auto& memory) {
+			    return memory.kind == ShaderRecompiler::IR::ResourceKind::Buffer && memory.resource == i &&
+			           memory.idxen && memory.offset >= stride;
+		    })) {
+			const Common::FidelityCensus::Scope census(stage, key.hash);
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::StructOffsetPastStride);
+		}
+	}
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
 	auto& module = program.modules.emplace_back(ShaderModule {
