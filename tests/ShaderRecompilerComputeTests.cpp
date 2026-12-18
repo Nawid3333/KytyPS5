@@ -58003,6 +58003,157 @@ void CheckPm4WaitResume(RenderContext &renderer) {
   std::printf("[host]    %-32s ok\n", "Pm4WaitResume");
 }
 
+void CheckPm4WaitAfterOwnLabelWrite(VulkanHarness &vulkan) {
+  constexpr const char *name = "Pm4WaitAfterOwnLabelWrite";
+  constexpr uint64_t size = 0x10000;
+  constexpr uintptr_t gpu_base = 0x0000000205200000ull;
+  constexpr uintptr_t cpu_base = gpu_base + size;
+  int64_t direct_offset = -1;
+  Require(name, "allocation",
+          Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+              0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0,
+              &direct_offset) == 0,
+          "label allocation failed");
+  for (const auto base : {gpu_base, cpu_base}) {
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct_offset,
+                                                           size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "label mapping failed");
+  }
+  auto &label = *reinterpret_cast<volatile uint64_t *>(gpu_base);
+  auto &cpu_label = *reinterpret_cast<volatile uint64_t *>(cpu_base);
+  cpu_label = 5;
+  Require(name, "alias", label == 5, "the two mappings do not share their memory");
+
+  RenderContext context(vulkan.RuntimeContext());
+  CommandProcessor processor(context, 0);
+  processor.BufferInit();
+  uint32_t done = 0;
+  using Stream = std::vector<uint32_t>;
+  const auto low = [](uint64_t value) { return static_cast<uint32_t>(value); };
+  const auto high = [](uint64_t value) { return static_cast<uint32_t>(value >> 32u); };
+  const auto write = [&](uint64_t address, uint32_t value) {
+    return Stream{KYTY_PM4(6, Pm4::IT_WRITE_DATA, 0), 0x00100200u, low(address), high(address),
+                  value, 0};
+  };
+  const auto release = [&](uint64_t address, uint32_t value) {
+    return Stream{KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x514u, 0x40010000u, low(address),
+                  high(address), value, 0, 0};
+  };
+  const auto fill = [&](uint64_t address, uint32_t value) {
+    return Stream{KYTY_PM4(7, Pm4::IT_DMA_DATA, 0), 2u << 29u, value, 0, low(address),
+                  high(address), 8};
+  };
+  const auto wait = [&](uint64_t address, uint32_t value, bool prefetch_parser) {
+    return Stream{KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0), prefetch_parser ? 0x113u : 0x13u,
+                  low(address), high(address), value, 0, UINT32_MAX, UINT32_MAX, 0x19};
+  };
+  const auto finish = [&] {
+    const auto address = reinterpret_cast<uint64_t>(&done);
+    return Stream{KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(address), high(address), 7};
+  };
+  const auto join = [](std::initializer_list<Stream> parts) {
+    Stream joined;
+    for (const auto &part : parts) {
+      joined.insert(joined.end(), part.begin(), part.end());
+    }
+    return joined;
+  };
+  const auto completes = [&](const Stream &commands, Pm4Execution &execution) {
+    done = 0;
+    return processor.Process(execution, commands) == Pm4ProcessResult::Complete && done == 7;
+  };
+
+  const auto wait32 = [&](uint64_t address, uint32_t value) {
+    return Stream{KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), 0x113u, low(address), high(address), value,
+                  UINT32_MAX, 0x19};
+  };
+  const auto elsewhere = fill(gpu_base + sizeof(uint64_t), 0);
+  for (const auto &set : {write(gpu_base, 1), release(gpu_base, 1)}) {
+    for (const auto &own_wait :
+         {wait(gpu_base, 1, true), wait(gpu_base, 1, false), wait32(gpu_base, 1)}) {
+      cpu_label = 0;
+      Pm4Execution reset;
+      Require(name, "reset after the write",
+              completes(join({set, write(cpu_base, 0), elsewhere, own_wait, own_wait, finish()}),
+                        reset) && label == 0,
+              "a wait missed the queue's own label write that another agent reset");
+    }
+  }
+
+  uint64_t other = 0;
+  const auto other_address = reinterpret_cast<uint64_t>(&other);
+  struct Synchronization {
+    const char *step;
+    Stream packets;
+    size_t released_word;
+    uint32_t released_value;
+  };
+  const std::array synchronizations{
+      Synchronization{"wait", wait(other_address, 1, true), 4, 1},
+      Synchronization{"rewind", {0xc0005900u, 0}, 1, 0x80000000u},
+      Synchronization{"semaphore", {0xc0023900u, low(other_address), high(other_address), 0xe0000000u},
+                      3, 0xe0000000u},
+  };
+  for (const auto &[step, packets, released_word, released_value] : synchronizations) {
+    cpu_label = 0;
+    other = 0;
+    const auto set = write(gpu_base, 1);
+    auto handshake = join({set, packets, wait(gpu_base, 1, true), finish()});
+    Pm4Execution execution;
+    Require(name, step, !completes(handshake, execution) && label == 1,
+            "the other agent's part did not block");
+    cpu_label = 0;
+    other = 1;
+    handshake[set.size() + released_word] = released_value;
+    Require(name, step, !completes(handshake, execution),
+            "a wait used a label write from before a synchronization with another agent");
+    cpu_label = 1;
+    Require(name, step, completes(handshake, execution),
+            "a wait did not read the label after a synchronization");
+  }
+
+  const std::array replacements{
+      std::pair{"own reset", write(gpu_base, 0)},
+      std::pair{"own fill", fill(gpu_base, 0)},
+      std::pair{"own clock", Stream{KYTY_PM4(6, Pm4::IT_COPY_DATA, 0), 0x40010104u, 0, 0,
+                                    low(gpu_base), high(gpu_base)}},
+      std::pair{"own block", Stream{KYTY_PM4(8, Pm4::IT_WRITE_DATA, 0), 0x00100200u, low(gpu_base),
+                                    high(gpu_base), 0, 0, 0, 0}},
+      std::pair{"own register", Stream{KYTY_PM4(6, Pm4::IT_WRITE_DATA, 0), 0x00110200u,
+                                       low(gpu_base), high(gpu_base), 1, 0}},
+      std::pair{"own semaphore signal",
+                Stream{0xc0023900u, low(gpu_base), high(gpu_base), 0xc0000000u}},
+      std::pair{"own GDS read", Stream{KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x514u, 0xa0010000u,
+                                       low(gpu_base), high(gpu_base), 2u << 16u, 0, 0}},
+      std::pair{"own occlusion counter", Stream{KYTY_PM4(4, Pm4::IT_EVENT_WRITE, 0), 0x139u,
+                                                low(gpu_base), high(gpu_base)}},
+  };
+  for (const auto &[step, packets] : replacements) {
+    Pm4Execution execution;
+    Require(name, step,
+            !completes(join({write(gpu_base, 1), packets, wait(gpu_base, 1, true), finish()}),
+                       execution),
+            "a wait used a label write the queue itself replaced");
+  }
+  cpu_label = 0;
+  Pm4Execution next;
+  Require(name, "next submission", !completes(join({wait(gpu_base, 1, true), finish()}), next),
+          "a wait used a label write of an earlier submission");
+
+  context.GetCommandScheduler().Finish();
+  for (const auto base : {gpu_base, cpu_base}) {
+    Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(base, size) == 0,
+            "label unmap failed");
+  }
+  Require(name, "release",
+          Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, size) == 0,
+          "label release failed");
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 void CheckPm4LodStats(RenderContext &renderer) {
   constexpr const char *name = "Pm4LodStats";
   CommandProcessor processor(renderer, 0);
@@ -59276,6 +59427,7 @@ int main(int argc, char **argv) {
     CheckAgcSystemTable(vulkan.RuntimeRenderer());
     CheckPm4IndirectControlFlow(vulkan.RuntimeRenderer());
     CheckPm4WaitResume(vulkan.RuntimeRenderer());
+    CheckPm4WaitAfterOwnLabelWrite(vulkan);
     CheckPm4RewindResume(vulkan.RuntimeRenderer());
     return 0;
   }
@@ -59467,6 +59619,7 @@ int main(int argc, char **argv) {
     CheckPm4AcquireMemPackets(vulkan.RuntimeRenderer());
     CheckPm4WaitPackets(vulkan.RuntimeRenderer());
     CheckPm4WaitResume(vulkan.RuntimeRenderer());
+    CheckPm4WaitAfterOwnLabelWrite(vulkan);
     CheckPm4LodStats(vulkan.RuntimeRenderer());
     CheckPm4LodStatsBoundTextures(vulkan, false);
     CheckPm4LodStatsBoundTextures(vulkan, true);
@@ -59800,6 +59953,7 @@ int main(int argc, char **argv) {
   CheckPm4ContextStateOperations(vulkan.RuntimeRenderer());
   CheckPm4IndirectControlFlow(vulkan.RuntimeRenderer());
   CheckPm4WaitResume(vulkan.RuntimeRenderer());
+  CheckPm4WaitAfterOwnLabelWrite(vulkan);
   CheckPm4LodStats(vulkan.RuntimeRenderer());
   CheckPm4LodStatsBoundTextures(vulkan, false);
   CheckPm4LodStatsBoundTextures(vulkan, true);

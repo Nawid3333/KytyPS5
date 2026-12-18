@@ -240,10 +240,31 @@ void CommandProcessor::BufferWait() {
 
 void CommandProcessor::WaitForRewind(bool valid) {
 	if (!valid) {
-		Libs::HangReport::NoteGpuWait(m_interrupt_event_id, Libs::HangReport::GpuWaitKind::Rewind, 0,
-		                              0, 0, 0, 0);
+		Libs::HangReport::NoteGpuWait(m_interrupt_event_id, Libs::HangReport::GpuWaitKind::Rewind,
+		                              0, 0, 0, 0, 0);
 		SuspendPm4();
 	}
+	ForgetLabelWrites();
+}
+
+void CommandProcessor::RememberLabelWrite(uint64_t address, const void* data, uint64_t size) {
+	EXIT_IF(g_current_execution == nullptr);
+	std::array<uint32_t, 2> words {};
+	if (size > sizeof(words)) {
+		ForgetLabelWrites(address, size);
+		return;
+	}
+	std::memcpy(words.data(), data, size);
+	for (uint32_t i = 0; i < size / sizeof(uint32_t); i++) {
+		g_current_execution->m_label_words_since_sync[address + i * sizeof(uint32_t)] = words[i];
+	}
+}
+
+void CommandProcessor::ForgetLabelWrites(uint64_t address, uint64_t size) {
+	EXIT_IF(g_current_execution == nullptr);
+	std::erase_if(g_current_execution->m_label_words_since_sync, [address, size](const auto& word) {
+		return word.first >= address && word.first - address < size;
+	});
 }
 
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func) {
@@ -276,8 +297,26 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
-	const T value = *static_cast<const volatile T*>(addr);
-	const bool passed = TestWaitRegMemValue(value, ref, mask, func);
+	const auto& own_words   = g_current_execution->m_label_words_since_sync;
+	uint64_t    own_value   = 0;
+	bool        own_written = true;
+	for (uint32_t i = 0; i < sizeof(T) / sizeof(uint32_t); i++) {
+		const auto word = own_words.find(reinterpret_cast<uint64_t>(addr) + i * sizeof(uint32_t));
+		if (word == own_words.end()) {
+			own_written = false;
+			break;
+		}
+		own_value |= static_cast<uint64_t>(word->second) << (i * 32u);
+	}
+	if (own_written && TestWaitRegMemValue(own_value, ref, mask, func)) {
+		if (!TestWaitRegMemValue(*static_cast<const volatile T*>(addr), ref, mask, func)) {
+			Libs::HangReport::NoteSavedWait(m_interrupt_event_id, reinterpret_cast<uint64_t>(addr),
+			                                static_cast<uint64_t>(*addr), own_value);
+		}
+		return;
+	}
+	const T    value              = *static_cast<const volatile T*>(addr);
+	const bool passed             = TestWaitRegMemValue(value, ref, mask, func);
 	const auto [commands, offset] = CurrentPacket();
 	Libs::HangReport::NoteLabelWait(m_interrupt_event_id, reinterpret_cast<uint64_t>(addr),
 	                                static_cast<uint32_t>(value), static_cast<uint32_t>(ref),
@@ -285,13 +324,15 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	if (!passed) {
 		Libs::HangReport::WatchLabelWait(reinterpret_cast<uint64_t>(addr));
 		Libs::HangReport::NoteGpuWait(m_interrupt_event_id, Libs::HangReport::GpuWaitKind::RegMem,
-		                              reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(*addr),
-		                              static_cast<uint64_t>(ref), static_cast<uint64_t>(mask), func);
+		                              reinterpret_cast<uint64_t>(addr),
+		                              static_cast<uint64_t>(*addr), static_cast<uint64_t>(ref),
+		                              static_cast<uint64_t>(mask), func);
 		Libs::HangReport::NoteGpuWaitModified(m_interrupt_event_id,
 		                                      m_renderer.GetBufferCache().IsRegionGpuModified(
 		                                          reinterpret_cast<uint64_t>(addr), sizeof(T)));
 		SuspendPm4();
 	}
+	ForgetLabelWrites();
 }
 
 template void CommandProcessor::WaitRegMem<uint32_t>(uint32_t, const uint32_t*, uint32_t, uint32_t,
@@ -303,12 +344,14 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	if (signal) {
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
-		Libs::HangReport::NoteGpuWait(m_interrupt_event_id, Libs::HangReport::GpuWaitKind::Semaphore,
+		Libs::HangReport::NoteGpuWait(m_interrupt_event_id,
+		                              Libs::HangReport::GpuWaitKind::Semaphore,
 		                              reinterpret_cast<uint64_t>(counter), 0, 1, ~0ull, 5);
 		SuspendPm4();
 	} else {
 		(*counter)--;
 	}
+	ForgetLabelWrites();
 }
 
 void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_num,
@@ -333,6 +376,11 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	if (write_one_address && dw_num > 1) {
+		RememberLabelWrite(dst, src + dw_num - 1, sizeof(uint32_t));
+	} else {
+		RememberLabelWrite(dst, src, uint64_t {dw_num} * sizeof(uint32_t));
+	}
 	const uint64_t written =
 	    write_one_address ? sizeof(uint32_t) : uint64_t {dw_num} * sizeof(uint32_t);
 	Libs::HangReport::NoteGpuWrite(
@@ -359,11 +407,11 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 		     num_bytes);
 	}
 	const auto value = Sync::ReadReferenceClock();
+	RememberLabelWrite(dst_address, &value, num_bytes);
 	std::memcpy(reinterpret_cast<void*>(dst_address), &value, num_bytes);
 	static std::atomic<uint32_t> clock_log_count {0};
 	if (clock_log_count.fetch_add(1) < 64) {
-		LOGF("\t copy_data reference clock: dst=0x%016" PRIx64 " value=0x%016" PRIx64
-		     " size=%u\n",
+		LOGF("\t copy_data reference clock: dst=0x%016" PRIx64 " value=0x%016" PRIx64 " size=%u\n",
 		     dst_address, value, num_bytes);
 	}
 }
@@ -394,6 +442,7 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	if (num_bytes == 0) {
 		return;
 	}
+	ForgetLabelWrites(dst_address_or_offset, num_bytes);
 	auto decode_gds = [](uint8_t selector, bool& is_gds) {
 		switch (selector) {
 			case 0:
@@ -435,10 +484,10 @@ void GuestGpu::Enqueue(Submission submission) {
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	if (submission.type == SubmissionType::Commands) {
-		Libs::HangReport::PushLabelEvent(
-		    Libs::HangReport::LabelEventKind::Submit, 0, static_cast<int>(submission.queue_id),
-		    static_cast<uint32_t>(m_submission_count), 0,
-		    static_cast<uint32_t>(submission.commands.size()));
+		Libs::HangReport::PushLabelEvent(Libs::HangReport::LabelEventKind::Submit, 0,
+		                                 static_cast<int>(submission.queue_id),
+		                                 static_cast<uint32_t>(m_submission_count), 0,
+		                                 static_cast<uint32_t>(submission.commands.size()));
 	}
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
@@ -570,9 +619,7 @@ bool GuestGpu::Process(Submission& submission) {
 				cp.BufferFlush();
 			}
 			break;
-		case SubmissionType::FlipPreparation:
-			cp.PrepareCpuFlip(submission.flip_request_id);
-			break;
+		case SubmissionType::FlipPreparation: cp.PrepareCpuFlip(submission.flip_request_id); break;
 		case SubmissionType::SuspendPoint:
 			// Age caches at the frame boundary, not once per command list.
 			m_renderer.RunGarbageCollector();
@@ -580,8 +627,8 @@ bool GuestGpu::Process(Submission& submission) {
 			cp.Reset();
 			// Like completion labels, the point has executed once the CP has submitted every
 			// packet before it, without waiting for the host GPU.
-			Libs::HangReport::PushLabelEvent(Libs::HangReport::LabelEventKind::SuspendRun, 0, 0, 0, 0,
-			                                 0);
+			Libs::HangReport::PushLabelEvent(Libs::HangReport::LabelEventKind::SuspendRun, 0, 0, 0,
+			                                 0, 0);
 			m_suspend_point_ready.release();
 			break;
 	}
@@ -621,6 +668,7 @@ void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands,
 void CommandProcessor::SuspendPm4() {
 	EXIT_IF(g_current_execution == nullptr);
 	g_current_execution->m_suspended = true;
+	ForgetLabelWrites();
 }
 
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
@@ -749,24 +797,22 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 	uint64_t value = 0;
 
 	switch (op) {
-		case 0x00:
-			m_predicate_skip = false;
-			return;
+		case 0x00: m_predicate_skip = false; return;
 		case 0x01: {
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
 			m_renderer.GetOcclusionQueries().Publish();
 			// One begin/end pair per DB; bit 63 marks each counter ready.
 			constexpr uint64_t ready_bit = 1ull << 63u;
-			const auto* results = reinterpret_cast<const volatile uint64_t*>(address);
+			const auto*        results   = reinterpret_cast<const volatile uint64_t*>(address);
 			for (uint32_t db = 0; db < 16u; db++) {
 				const auto begin = results[db * 2u];
 				const auto end   = results[db * 2u + 1u];
 				if ((begin & end & ready_bit) == 0) {
 					if (wait_op == 0) {
-						Libs::HangReport::NoteGpuWait(
-						    m_interrupt_event_id, Libs::HangReport::GpuWaitKind::Predicate,
-						    reinterpret_cast<uint64_t>(&results[db * 2u]), begin & end, ready_bit,
-						    ready_bit, 0);
+						Libs::HangReport::NoteGpuWait(m_interrupt_event_id,
+						                              Libs::HangReport::GpuWaitKind::Predicate,
+						                              reinterpret_cast<uint64_t>(&results[db * 2u]),
+						                              begin & end, ready_bit, ready_bit, 0);
 						SuspendPm4();
 					} else {
 						m_predicate_skip = false;
@@ -833,8 +879,7 @@ static void PatchIndirectDrawOffsets(CommandProcessor& cp, IndirectDrawRegisters
 		if (location == Pm4::SH_NOP) {
 			return;
 		}
-		EXIT_NOT_IMPLEMENTED(location >= Pm4::SH_NUM ||
-		                     g_hw_sh_indirect_func[location] == nullptr);
+		EXIT_NOT_IMPLEMENTED(location >= Pm4::SH_NUM || g_hw_sh_indirect_func[location] == nullptr);
 		g_hw_sh_indirect_func[location](cp, location, value);
 	};
 	write(registers.vertex_offset, vertex_offset);
@@ -969,6 +1014,7 @@ void CommandProcessor::WaitFlipDone(const uint64_t* label) {
 	BufferFlush();
 
 	m_renderer.GetVideoOut().WaitFlipDone(label);
+	ForgetLabelWrites();
 }
 
 void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector, void* address,
@@ -989,8 +1035,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	EXIT_NOT_IMPLEMENTED(interrupt_selector > 4);
 	const bool interrupt = (interrupt_selector != 0 && interrupt_selector != 3);
 	// kSendIntCtx has no label, and kOnly writes none on graphics queues.
-	const bool label_dropped = interrupt_selector == 4 ||
-	                           (interrupt_selector == 1 && !IsAsyncComputeQueue());
+	const bool label_dropped =
+	    interrupt_selector == 4 || (interrupt_selector == 1 && !IsAsyncComputeQueue());
 	if (address != nullptr && data_sel != 0) {
 		Libs::HangReport::NoteGpuWrite(
 		    m_interrupt_event_id,
@@ -1018,6 +1064,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	const auto write_label = [this, address](const void* value, uint64_t size) {
 		const auto vaddr   = reinterpret_cast<uint64_t>(address);
 		auto&      buffers = m_renderer.GetBufferCache();
+		RememberLabelWrite(vaddr, value, size);
 		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
 		    buffers.HasGpuDirtyBytes(vaddr, size) ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
@@ -1037,6 +1084,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		case 5: {
 			GetScheduler().Finish();
 			const auto gds = static_cast<uint32_t>(data);
+			ForgetLabelWrites(reinterpret_cast<uint64_t>(address),
+			                  uint64_t {gds >> 16u} * sizeof(uint32_t));
 			Sync::ReadGds(*m_renderer.GetBufferCache().GetGdsBuffer(),
 			              static_cast<uint32_t*>(address), gds & 0xffffu, gds >> 16u);
 			break;
@@ -1111,6 +1160,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 				     "\n",
 				     event_index, event_address);
 			}
+			ForgetLabelWrites(event_address, 32u * sizeof(uint64_t));
 			if (auto& queries = m_renderer.GetOcclusionQueries(); queries.Enabled()) {
 				queries.Dump(event_address);
 				break;

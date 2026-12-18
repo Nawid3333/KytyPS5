@@ -39,9 +39,9 @@ void Report(const std::vector<CallSlot*>& slots, const std::vector<Seen>& seen, 
 		const auto* slot     = slots[index];
 		const auto* library  = slot->library.load(std::memory_order_relaxed);
 		const auto* function = slot->function.load(std::memory_order_relaxed);
-		const auto  state    = seen[index].last_active <= stall_start
-		                           ? fmt::format("no HLE call for {} s", tick - seen[index].last_active)
-		                           : std::string("still calling");
+		const auto state = seen[index].last_active <= stall_start
+		                       ? fmt::format("no HLE call for {} s", tick - seen[index].last_active)
+		                       : std::string("still calling");
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "[HANG] thread={} name={} last={}::{} {}\n", slot->thread_id,
 		    slot->name[0] != '\0' ? slot->name : "-", library != nullptr ? library : "-",
@@ -196,7 +196,8 @@ const char* LabelEventName(LabelEventKind kind, uint32_t where) {
 	switch (kind) {
 		case LabelEventKind::Write: return "cp-write";
 		case LabelEventKind::Change:
-			return where < LABEL_CHECK_RUN_START ? "changed-during-packet" : "changed-between-packets";
+			return where < LABEL_CHECK_RUN_START ? "changed-during-packet"
+			                                     : "changed-between-packets";
 		case LabelEventKind::WaitBlocked: return "wait-blocked";
 		case LabelEventKind::WaitPassed: return "wait-passed";
 		case LabelEventKind::Submit: return "submit";
@@ -215,14 +216,15 @@ void ReportTimeline(uint64_t address) {
 		return;
 	}
 	const auto last = events.back().time_us;
-	Log::WriteToConsoleAndLog(fmt::format(
-	    "[LABEL] timeline of 0x{:016x}: {} events, {} now\n", address, events.size(),
-	    *reinterpret_cast<const volatile uint32_t*>(address)));
+	Log::WriteToConsoleAndLog(fmt::format("[LABEL] timeline of 0x{:016x}: {} events, {} now\n",
+	                                      address, events.size(),
+	                                      *reinterpret_cast<const volatile uint32_t*>(address)));
 	for (const auto& event: events) {
-		Log::WriteToConsoleAndLog(fmt::format(
-		    "[LABEL] {:+10d} us {} queue=0x{:02x} 0x{:x} -> 0x{:x} where=0x{:x} flip={} packet={}\n",
-		    event.time_us - last, LabelEventName(event.kind, event.where), event.queue, event.old_value,
-		    event.value, event.where, event.flips, event.packets));
+		Log::WriteToConsoleAndLog(
+		    fmt::format("[LABEL] {:+10d} us {} queue=0x{:02x} 0x{:x} -> 0x{:x} where=0x{:x} "
+		                "flip={} packet={}\n",
+		                event.time_us - last, LabelEventName(event.kind, event.where), event.queue,
+		                event.old_value, event.value, event.where, event.flips, event.packets));
 	}
 	size_t shown = 0;
 	for (auto event = events.rbegin(); event != events.rend() && shown < CONTEXTS; ++event) {
@@ -232,11 +234,12 @@ void ReportTimeline(uint64_t address) {
 		shown++;
 		std::string words;
 		for (uint32_t i = 0; i < event->context_dw; i++) {
-			words += fmt::format("{}{:08x}", i == event->context_at ? " >" : " ", event->context[i]);
+			words +=
+			    fmt::format("{}{:08x}", i == event->context_at ? " >" : " ", event->context[i]);
 		}
 		Log::WriteToConsoleAndLog(fmt::format("[LABEL] packets around {} at {:+d} us:{}\n",
-		                                      LabelEventName(event->kind, event->where), event->time_us - last,
-		                                      words));
+		                                      LabelEventName(event->kind, event->where),
+		                                      event->time_us - last, words));
 	}
 }
 
@@ -280,9 +283,9 @@ void ReportLastCalls(const std::vector<CallSlot*>& slots, const std::vector<Seen
 		for (uint64_t back = std::min(SHOWN, count); back > 0; back--) {
 			const auto call = slot->last[(count - back) % CallSlot::LAST_CALLS];
 			if (call.function != nullptr) {
-				Log::WriteToConsoleAndLog(fmt::format("[CALLS] thread={} -{}us {}::{} from 0x{:x}\n",
-				                                      slot->thread_id, now - call.time_us, call.library,
-				                                      call.function, call.caller));
+				Log::WriteToConsoleAndLog(
+				    fmt::format("[CALLS] thread={} -{}us {}::{} from 0x{:x}\n", slot->thread_id,
+				                now - call.time_us, call.library, call.function, call.caller));
 			}
 		}
 	}
@@ -354,6 +357,24 @@ void Start() {
 		g_identify.store(IdentifyThread, std::memory_order_release);
 		StartLabelWriters();
 		std::thread(Watch).detach();
+	}
+}
+
+void NoteSavedWait(int queue, uint64_t address, uint64_t value, uint64_t written) {
+	static std::atomic_uint64_t saved {0};
+	constexpr uint64_t          LINES = 200;
+	const auto                  count = saved.fetch_add(1) + 1;
+	WatchLabelWriters(address);
+	if (count > LINES) {
+		return;
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[SAVED] {} queue=0x{:02x} label=0x{:x} holds 0x{:x}, the queue wrote 0x{:x} just "
+	    "before: the wait goes on\n",
+	    count, queue, address, value, written));
+	constexpr uint64_t WRITER_REPORTS = 8;
+	if (count <= WRITER_REPORTS) {
+		ReportLabelWriters();
 	}
 }
 

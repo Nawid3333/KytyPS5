@@ -60,7 +60,7 @@ inline void NoteCall(const char* library, const char* function, const void* call
 	}
 	g_slot->library.store(library, std::memory_order_relaxed);
 	g_slot->function.store(function, std::memory_order_relaxed);
-	const auto count = g_slot->calls.load(std::memory_order_relaxed);
+	const auto count                           = g_slot->calls.load(std::memory_order_relaxed);
 	g_slot->last[count % CallSlot::LAST_CALLS] = {library, function,
 	                                              reinterpret_cast<uint64_t>(caller), CallTimeUs()};
 	g_slot->calls.store(count + 1, std::memory_order_relaxed);
@@ -128,8 +128,8 @@ struct LabelWatch {
 inline constexpr size_t LABEL_WATCH = 16;
 inline LabelWatch       g_label_watch[LABEL_WATCH];
 
-inline constexpr uint32_t LABEL_CHECK_RUN_START   = 0x100;
-inline constexpr uint32_t LABEL_CHECK_DEFERRED    = 0x101;
+inline constexpr uint32_t LABEL_CHECK_RUN_START = 0x100;
+inline constexpr uint32_t LABEL_CHECK_DEFERRED  = 0x101;
 
 struct LabelChange {
 	std::atomic<uint64_t> address {0};
@@ -206,6 +206,8 @@ inline void NoteLabelWrite(int queue, uint64_t address, uint32_t value,
 		label->value = value;
 	}
 }
+
+void NoteSavedWait(int queue, uint64_t address, uint64_t value, uint64_t written);
 
 inline void CheckLabels(int queue, uint32_t where) {
 	ExcludeCurrentThreadFromLabelWriters();

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -51,6 +52,8 @@ private:
 	bool                      m_chain         = false;
 	bool                      m_suspended     = false;
 	bool                      m_made_progress = false;
+
+	std::unordered_map<uint64_t, uint32_t> m_label_words_since_sync;
 };
 
 class CommandProcessor {
@@ -119,25 +122,27 @@ public:
 	[[nodiscard]] bool IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
 
 private:
-	void ProcessPm4(Pm4Execution& execution);
+	void                                                ProcessPm4(Pm4Execution& execution);
 	static std::pair<std::span<const uint32_t>, size_t> CurrentPacket();
-	void SuspendPm4();
-	void                CountDraw();
-	uint32_t            NumInstances();
-	const void*         IndexAddress(uint32_t first_index) const;
-	CommandScheduler&   GetScheduler() const { return m_renderer.GetCommandScheduler(); }
-	CommandBuffer&      CurrentBuffer() { return GetScheduler().Current(); }
+	void                                                SuspendPm4();
+	static void       RememberLabelWrite(uint64_t address, const void* data, uint64_t size);
+	static void       ForgetLabelWrites(uint64_t address = 0, uint64_t size = UINT64_MAX);
+	void              CountDraw();
+	uint32_t          NumInstances();
+	const void*       IndexAddress(uint32_t first_index) const;
+	CommandScheduler& GetScheduler() const { return m_renderer.GetCommandScheduler(); }
+	CommandBuffer&    CurrentBuffer() { return GetScheduler().Current(); }
 
-	RenderContext& m_renderer;
-	HW::Context    m_ctx;
+	RenderContext&             m_renderer;
+	HW::Context                m_ctx;
 	std::optional<HW::Context> m_saved_ctx;
-	HW::UserConfig m_ucfg;
-	HW::Shader     m_sh_ctx;
-	uint32_t       m_index_type_and_size              = 0;
-	uint32_t       m_index_buffer_size                = 0;
-	uint64_t       m_index_base_addr                  = 0;
-	uint64_t       m_draw_indirect_args_base_addr     = 0;
-	uint64_t       m_dispatch_indirect_args_base_addr = 0;
+	HW::UserConfig             m_ucfg;
+	HW::Shader                 m_sh_ctx;
+	uint32_t                   m_index_type_and_size              = 0;
+	uint32_t                   m_index_buffer_size                = 0;
+	uint64_t                   m_index_base_addr                  = 0;
+	uint64_t                   m_draw_indirect_args_base_addr     = 0;
+	uint64_t                   m_dispatch_indirect_args_base_addr = 0;
 	// Persistent draw state. Indirect draws leave the address of their last instance count,
 	// read only when a later draw inherits it.
 	uint32_t m_num_instances      = 1;
