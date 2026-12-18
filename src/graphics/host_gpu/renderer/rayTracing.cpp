@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/deviceLossDiag.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
@@ -613,7 +614,9 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	const auto dispatch = [&](Mode mode, size_t groups) {
 		const Push push {table, mode};
 		command.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+		const auto loss_id = DeviceLossDiag::BeginInternal(command, "BVH mirror");
 		command.dispatch(static_cast<uint32_t>(groups), 1, 1);
+		DeviceLossDiag::End(command, loss_id);
 	};
 	if (!area.walks.empty()) {
 		command.bindPipeline(vk::PipelineBindPoint::eCompute, m_walk_pipeline);

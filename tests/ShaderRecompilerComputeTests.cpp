@@ -31,6 +31,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/deviceLossDiag.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -1512,6 +1513,25 @@ void CheckLeastRecentlyUsedCacheOrdering() {
           visited == std::vector<uint32_t>{1, 3, 2},
           "touching a non-tail item left a cycle or changed LRU order");
   std::printf("[host]    %-32s ok\n", "LeastRecentlyUsedCache");
+}
+
+void CheckShaderFindCodeByHash() {
+  static std::vector<u32> code = {EncodeVop1(0x01, 1, 20)};
+  if (code.size() == 1) AppendEnd(&code);
+  const auto bytes = static_cast<u32>(code.size() * sizeof(u32));
+  const auto address = reinterpret_cast<uint64_t>(code.data());
+  ShaderMapUserData(address, {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = bytes});
+  const auto hash = XXH3_64bits(code.data(), bytes);
+  const auto found = ShaderFindCode(hash);
+  Require("ShaderFindCode", "mapped hash",
+          found.size() == 1 && found[0].addr == address && found[0].size_bytes == bytes,
+          "a mapped shader was not found by its hash");
+  Require("ShaderFindCode", "unknown hash", ShaderFindCode(hash ^ 1u).empty(),
+          "an unknown hash matched a mapped shader");
+  Require("DeviceLossDiag", "report off",
+          DeviceLossDiag::Begin(vk::CommandBuffer {}, DeviceLossDiag::Kind::Draw, hash, 0, 1) == 0,
+          "a draw was recorded without --device-loss-report");
+  std::printf("[host]    %-32s ok\n", "ShaderFindCode");
 }
 
 struct BdaMapping {
@@ -58486,6 +58506,7 @@ int main(int argc, char **argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   EnsureConfigInitialized();
   CheckLeastRecentlyUsedCacheOrdering();
+  CheckShaderFindCodeByHash();
   if (argc == 2 && std::strcmp(argv[1], "--mul-hi24-only") == 0) {
     VulkanHarness vulkan;
     RunCase(&vulkan, VectorMulHi24(32));
