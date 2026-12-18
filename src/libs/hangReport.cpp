@@ -107,6 +107,52 @@ void ReportReadbacks(uint64_t address, uint64_t last_write) {
 	    pending));
 }
 
+std::string LabelCheckName(uint32_t where) {
+	if (where == LABEL_CHECK_RUN_START) {
+		return "at the start of a CP run (outside the CP)";
+	}
+	if (where == LABEL_CHECK_DEFERRED) {
+		return "after deferred GPU work on the CP thread";
+	}
+	return fmt::format("after PM4 packet op=0x{:02x}", where);
+}
+
+void ReportLabelChanges(uint64_t address, uint64_t last_write) {
+	const auto total   = g_label_change_count.load(std::memory_order_acquire);
+	const auto scanned = total < LABEL_CHANGE_RING ? total : LABEL_CHANGE_RING;
+	uint64_t   matches = 0;
+	uint64_t   after   = 0;
+	for (uint64_t back = 1; back <= scanned; back++) {
+		const auto& change = g_label_changes[(total - back) % LABEL_CHANGE_RING];
+		if (change.address.load(std::memory_order_relaxed) != address) {
+			continue;
+		}
+		const auto write = change.write.load(std::memory_order_relaxed);
+		after += write == last_write ? 1 : 0;
+		if (matches++ < 3) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[HANG] gpu label 0x{:016x}: change {} of the last {}: label write {} put 0x{:x}, "
+			    "0x{:x} seen on queue=0x{:02x} {}, {} CP checks and flip {} later\n",
+			    address, back, scanned, write, change.written.load(std::memory_order_relaxed),
+			    change.seen.load(std::memory_order_relaxed),
+			    change.queue.load(std::memory_order_relaxed),
+			    LabelCheckName(change.where.load(std::memory_order_relaxed)),
+			    change.packets.load(std::memory_order_relaxed),
+			    change.flips.load(std::memory_order_relaxed)));
+		}
+	}
+	const auto& watch = LabelWatchSlot(address);
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[HANG] gpu label 0x{:016x}: {} of the last {} watched label changes ({} in all) are this "
+	    "label, {} after its last label write {}; watch now addr=0x{:016x} value=0x{:x} "
+	    "waited={}, {} CP checks in all\n",
+	    address, matches, scanned, total, after,
+	    last_write != READBACK_PENDING ? std::to_string(last_write) : std::string("(none)"),
+	    watch.address.load(std::memory_order_relaxed), watch.value.load(std::memory_order_relaxed),
+	    watch.waited.load(std::memory_order_relaxed),
+	    g_cp_packets.load(std::memory_order_relaxed)));
+}
+
 void ReportWrites(uint64_t address) {
 	const auto total      = g_gpu_write_count.load(std::memory_order_acquire);
 	const auto scanned    = total < GPU_WRITE_RING ? total : GPU_WRITE_RING;
@@ -142,6 +188,7 @@ void ReportWrites(uint64_t address) {
 	                "bytes\n",
 	                address, matches, scanned, total, dropped, modified));
 	ReportReadbacks(address, last_write);
+	ReportLabelChanges(address, last_write);
 }
 
 void ReportGpu(const uint64_t* checks_at_flip) {

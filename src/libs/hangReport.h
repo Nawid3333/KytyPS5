@@ -96,6 +96,83 @@ inline constexpr size_t      GPU_WRITE_RING = 512;
 inline GpuWrite              g_gpu_writes[GPU_WRITE_RING];
 inline std::atomic<uint64_t> g_gpu_write_count {0};
 
+struct LabelWatch {
+	std::atomic<uint64_t> address {0};
+	std::atomic<uint32_t> value {0};
+	std::atomic<uint64_t> write {0};
+	std::atomic<uint32_t> waited {0};
+};
+
+inline constexpr size_t LABEL_WATCH = 16;
+inline LabelWatch       g_label_watch[LABEL_WATCH];
+
+inline constexpr uint32_t LABEL_CHECK_RUN_START   = 0x100;
+inline constexpr uint32_t LABEL_CHECK_DEFERRED    = 0x101;
+
+struct LabelChange {
+	std::atomic<uint64_t> address {0};
+	std::atomic<uint32_t> written {0};
+	std::atomic<uint32_t> seen {0};
+	std::atomic<uint64_t> write {0};
+	std::atomic<uint64_t> packets {0};
+	std::atomic<uint64_t> flips {0};
+	std::atomic<int>      queue {0};
+	std::atomic<uint32_t> where {0};
+};
+
+inline constexpr size_t      LABEL_CHANGE_RING = 256;
+inline LabelChange           g_label_changes[LABEL_CHANGE_RING];
+inline std::atomic<uint64_t> g_label_change_count {0};
+inline std::atomic<uint64_t> g_cp_packets {0};
+
+inline LabelWatch& LabelWatchSlot(uint64_t address) {
+	return g_label_watch[(address >> 2u) % LABEL_WATCH];
+}
+
+inline void WatchLabelWrite(uint64_t address, uint32_t value, uint64_t write) {
+	auto& watch = LabelWatchSlot(address);
+	if (watch.address.load(std::memory_order_relaxed) != address) {
+		watch.waited.store(0, std::memory_order_relaxed);
+		watch.address.store(address, std::memory_order_relaxed);
+	}
+	watch.value.store(value, std::memory_order_relaxed);
+	watch.write.store(write, std::memory_order_relaxed);
+}
+
+inline void WatchLabelWait(uint64_t address) {
+	auto& watch = LabelWatchSlot(address);
+	if (watch.address.load(std::memory_order_relaxed) == address) {
+		watch.waited.store(1, std::memory_order_relaxed);
+	}
+}
+
+inline void CheckLabels(int queue, uint32_t where) {
+	const auto packets = g_cp_packets.fetch_add(1, std::memory_order_relaxed);
+	for (auto& watch: g_label_watch) {
+		if (watch.waited.load(std::memory_order_relaxed) == 0) {
+			continue;
+		}
+		const auto address = watch.address.load(std::memory_order_relaxed);
+		const auto value   = watch.value.load(std::memory_order_relaxed);
+		const auto seen    = *reinterpret_cast<const volatile uint32_t*>(address);
+		if (seen == value) {
+			continue;
+		}
+		const auto id     = g_label_change_count.load(std::memory_order_relaxed);
+		auto&      change = g_label_changes[id % LABEL_CHANGE_RING];
+		change.address.store(address, std::memory_order_relaxed);
+		change.written.store(value, std::memory_order_relaxed);
+		change.seen.store(seen, std::memory_order_relaxed);
+		change.write.store(watch.write.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		change.packets.store(packets, std::memory_order_relaxed);
+		change.flips.store(g_flips.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		change.queue.store(queue, std::memory_order_relaxed);
+		change.where.store(where, std::memory_order_relaxed);
+		g_label_change_count.store(id + 1, std::memory_order_release);
+		watch.waited.store(0, std::memory_order_relaxed);
+	}
+}
+
 inline void NoteGpuWrite(int queue, GpuWriteKind kind, uint64_t address, uint64_t value,
                          uint32_t interrupt_selector, bool gpu_modified = false) {
 	const auto count = g_gpu_write_count.load(std::memory_order_relaxed);
@@ -106,6 +183,9 @@ inline void NoteGpuWrite(int queue, GpuWriteKind kind, uint64_t address, uint64_
 	write.value.store(value, std::memory_order_relaxed);
 	write.interrupt_selector.store(interrupt_selector, std::memory_order_relaxed);
 	write.gpu_modified.store(gpu_modified ? 1u : 0u, std::memory_order_relaxed);
+	if (kind == GpuWriteKind::WriteData) {
+		WatchLabelWrite(address, static_cast<uint32_t>(value), count);
+	}
 	g_gpu_write_count.store(count + 1, std::memory_order_release);
 }
 

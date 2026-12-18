@@ -266,6 +266,7 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	}
 
 	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+		Libs::HangReport::WatchLabelWait(reinterpret_cast<uint64_t>(addr));
 		Libs::HangReport::NoteGpuWait(m_interrupt_event_id, Libs::HangReport::GpuWaitKind::RegMem,
 		                              reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(*addr),
 		                              static_cast<uint64_t>(ref), static_cast<uint64_t>(mask), func);
@@ -574,6 +575,7 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 		~ExecutionScope() { g_current_execution = nullptr; }
 	} execution_scope(execution);
 
+	Libs::HangReport::CheckLabels(m_interrupt_event_id, Libs::HangReport::LABEL_CHECK_RUN_START);
 	ProcessPm4(execution);
 	return execution.m_buffer_stack.empty() ? Pm4ProcessResult::Complete
 	                                        : Pm4ProcessResult::Blocked;
@@ -596,6 +598,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	while (!execution.m_buffer_stack.empty()) {
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->ProcessCommands();
+			Libs::HangReport::CheckLabels(m_interrupt_event_id,
+			                              Libs::HangReport::LABEL_CHECK_DEFERRED);
 		}
 		auto& cursor = execution.m_buffer_stack.back();
 		if (cursor.offset_dw == cursor.commands.size()) {
@@ -659,6 +663,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
+		Libs::HangReport::CheckLabels(m_interrupt_event_id, opcode);
 		if (!execution.m_next_buffer.empty()) {
 			// Chains and taken branches reuse the fetcher; only calls retain a return cursor.
 			if (execution.m_chain) {
