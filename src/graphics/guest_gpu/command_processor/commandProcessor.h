@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -119,6 +120,7 @@ public:
 
 private:
 	void ProcessPm4(Pm4Execution& execution);
+	static std::pair<std::span<const uint32_t>, size_t> CurrentPacket();
 	void SuspendPm4();
 	void                CountDraw();
 	uint32_t            NumInstances();

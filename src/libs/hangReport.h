@@ -1,6 +1,8 @@
 #ifndef KYTY_LIBS_HANG_REPORT_H_
 #define KYTY_LIBS_HANG_REPORT_H_
 
+#include "libs/labelTimeline.h"
+
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -146,8 +148,55 @@ inline void WatchLabelWait(uint64_t address) {
 	}
 }
 
+inline void PushLabelEvent(LabelEventKind kind, uint64_t address, int queue, uint32_t where,
+                           uint32_t old_value, uint32_t value,
+                           std::span<const uint32_t> commands = {}, size_t offset = 0) {
+	LabelEvent event;
+	event.kind      = kind;
+	event.queue     = queue;
+	event.where     = where;
+	event.old_value = old_value;
+	event.value     = value;
+	event.address   = address;
+	event.flips     = g_flips.load(std::memory_order_relaxed);
+	event.packets   = g_cp_packets.load(std::memory_order_relaxed);
+	g_label_timeline.Push(event, commands, offset);
+}
+
+inline void NoteLabelWait(int queue, uint64_t address, uint32_t value, uint32_t reference,
+                          bool passed, std::span<const uint32_t> commands, size_t offset) {
+	auto* label = g_label_timeline.Add(address, value);
+	if (label == nullptr) {
+		return;
+	}
+	label->used = g_flips.load(std::memory_order_relaxed);
+	if (!passed && label->blocked) {
+		return;
+	}
+	label->blocked = !passed;
+	PushLabelEvent(passed ? LabelEventKind::WaitPassed : LabelEventKind::WaitBlocked, address,
+	               queue, 0, reference, value, commands, offset);
+}
+
+inline void NoteLabelWrite(int queue, uint64_t address, uint32_t value,
+                           std::span<const uint32_t> commands, size_t offset) {
+	if (auto* label = g_label_timeline.Find(address); label != nullptr) {
+		const auto before = *reinterpret_cast<const volatile uint32_t*>(address);
+		PushLabelEvent(LabelEventKind::Write, address, queue, 0, before, value, commands, offset);
+		label->value = value;
+	}
+}
+
 inline void CheckLabels(int queue, uint32_t where) {
 	const auto packets = g_cp_packets.fetch_add(1, std::memory_order_relaxed);
+	g_label_timeline.DropStale(g_flips.load(std::memory_order_relaxed));
+	for (auto& label: g_label_timeline.Labels()) {
+		const auto seen = *reinterpret_cast<const volatile uint32_t*>(label.address);
+		if (seen != label.value) {
+			PushLabelEvent(LabelEventKind::Change, label.address, queue, where, label.value, seen);
+			label.value = seen;
+		}
+	}
 	for (auto& watch: g_label_watch) {
 		if (watch.waited.load(std::memory_order_relaxed) == 0) {
 			continue;

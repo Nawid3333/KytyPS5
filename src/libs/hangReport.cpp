@@ -191,6 +191,53 @@ void ReportWrites(uint64_t address) {
 	ReportLabelChanges(address, last_write);
 }
 
+const char* LabelEventName(LabelEventKind kind) {
+	switch (kind) {
+		case LabelEventKind::Write: return "cp-write";
+		case LabelEventKind::Change: return "changed-by-other";
+		case LabelEventKind::WaitBlocked: return "wait-blocked";
+		case LabelEventKind::WaitPassed: return "wait-passed";
+		case LabelEventKind::Submit: return "submit";
+		case LabelEventKind::SuspendCall: return "suspend-point-call";
+		case LabelEventKind::SuspendReturn: return "suspend-point-return";
+		case LabelEventKind::SuspendRun: return "suspend-point-run";
+	}
+	return "?";
+}
+
+void ReportTimeline(uint64_t address) {
+	constexpr size_t EVENTS   = 160;
+	constexpr size_t CONTEXTS = 6;
+	const auto       events   = g_label_timeline.Last(address, EVENTS);
+	if (events.empty()) {
+		return;
+	}
+	const auto last = events.back().time_us;
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[LABEL] timeline of 0x{:016x}: {} events, {} now\n", address, events.size(),
+	    *reinterpret_cast<const volatile uint32_t*>(address)));
+	for (const auto& event: events) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[LABEL] {:+10d} us {} queue=0x{:02x} 0x{:x} -> 0x{:x} where=0x{:x} flip={} packet={}\n",
+		    event.time_us - last, LabelEventName(event.kind), event.queue, event.old_value,
+		    event.value, event.where, event.flips, event.packets));
+	}
+	size_t shown = 0;
+	for (auto event = events.rbegin(); event != events.rend() && shown < CONTEXTS; ++event) {
+		if (event->context_dw == 0) {
+			continue;
+		}
+		shown++;
+		std::string words;
+		for (uint32_t i = 0; i < event->context_dw; i++) {
+			words += fmt::format("{}{:08x}", i == event->context_at ? " >" : " ", event->context[i]);
+		}
+		Log::WriteToConsoleAndLog(fmt::format("[LABEL] packets around {} at {:+d} us:{}\n",
+		                                      LabelEventName(event->kind), event->time_us - last,
+		                                      words));
+	}
+}
+
 void ReportGpu(const uint64_t* checks_at_flip) {
 	bool any = false;
 	for (size_t queue = 0; queue < GPU_WAIT_QUEUES; queue++) {
@@ -211,6 +258,7 @@ void ReportGpu(const uint64_t* checks_at_flip) {
 		    wait.function.load(std::memory_order_relaxed),
 		    wait.gpu_modified.load(std::memory_order_relaxed), checks - checks_at_flip[queue]));
 		ReportWrites(wait.address.load(std::memory_order_relaxed));
+		ReportTimeline(wait.address.load(std::memory_order_relaxed));
 	}
 	if (!any) {
 		Log::WriteToConsoleAndLog("[HANG] gpu: no queue retried a wait since the last flip\n");

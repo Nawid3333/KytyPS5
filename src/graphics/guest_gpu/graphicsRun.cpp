@@ -146,7 +146,10 @@ void GuestGpu::SuspendPoint() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
 	// Do not hold a queue lock while waiting: asynchronous work may be needed to
 	// process the preceding graphics frame. The first point returns immediately.
+	Libs::HangReport::PushLabelEvent(Libs::HangReport::LabelEventKind::SuspendCall, 0, 0, 0, 0, 0);
 	m_suspend_point_ready.acquire();
+	Libs::HangReport::PushLabelEvent(Libs::HangReport::LabelEventKind::SuspendReturn, 0, 0, 0, 0,
+	                                 0);
 	Submission submission;
 	submission.type = SubmissionType::SuspendPoint;
 	Enqueue(std::move(submission));
@@ -258,6 +261,14 @@ bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t f
 	return false;
 }
 
+std::pair<std::span<const uint32_t>, size_t> CommandProcessor::CurrentPacket() {
+	if (g_current_execution == nullptr || g_current_execution->m_buffer_stack.empty()) {
+		return {};
+	}
+	const auto& cursor = g_current_execution->m_buffer_stack.back();
+	return {cursor.commands, cursor.offset_dw};
+}
+
 template <typename T>
 void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, uint32_t wait_op) {
 	EXIT_IF(addr == nullptr);
@@ -265,7 +276,13 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
-	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+	const T value = *static_cast<const volatile T*>(addr);
+	const bool passed = TestWaitRegMemValue(value, ref, mask, func);
+	const auto [commands, offset] = CurrentPacket();
+	Libs::HangReport::NoteLabelWait(m_interrupt_event_id, reinterpret_cast<uint64_t>(addr),
+	                                static_cast<uint32_t>(value), static_cast<uint32_t>(ref),
+	                                passed, commands, offset);
+	if (!passed) {
 		Libs::HangReport::WatchLabelWait(reinterpret_cast<uint64_t>(addr));
 		Libs::HangReport::NoteGpuWait(m_interrupt_event_id, Libs::HangReport::GpuWaitKind::RegMem,
 		                              reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(*addr),
@@ -322,6 +339,10 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 	    m_interrupt_event_id, Libs::HangReport::GpuWriteKind::WriteData, dst,
 	    dw_num != 0 ? src[0] : 0, 0,
 	    written != 0 && m_renderer.GetBufferCache().IsRegionGpuModified(dst, written));
+	if (dw_num != 0) {
+		const auto [commands, offset] = CurrentPacket();
+		Libs::HangReport::NoteLabelWrite(m_interrupt_event_id, dst, src[0], commands, offset);
+	}
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
@@ -412,6 +433,12 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 void GuestGpu::Enqueue(Submission submission) {
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
+	if (submission.type == SubmissionType::Commands) {
+		Libs::HangReport::PushLabelEvent(
+		    Libs::HangReport::LabelEventKind::Submit, 0, static_cast<int>(submission.queue_id),
+		    static_cast<uint32_t>(m_submission_count), 0,
+		    static_cast<uint32_t>(submission.commands.size()));
+	}
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
 	m_work_available.Signal();
@@ -552,6 +579,8 @@ bool GuestGpu::Process(Submission& submission) {
 			cp.Reset();
 			// Like completion labels, the point has executed once the CP has submitted every
 			// packet before it, without waiting for the host GPU.
+			Libs::HangReport::PushLabelEvent(Libs::HangReport::LabelEventKind::SuspendRun, 0, 0, 0, 0,
+			                                 0);
 			m_suspend_point_ready.release();
 			break;
 	}
