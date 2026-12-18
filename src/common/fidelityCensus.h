@@ -31,6 +31,7 @@ enum class Path : uint8_t {
 	LodStatsPlaceholder,
 	LateZStorage,
 	MeshRestartIgnored,
+	StructOffsetPastStride,
 	Count
 };
 
