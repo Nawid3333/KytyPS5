@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
+#include "libs/hangReport.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -171,6 +172,12 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	if (copies.empty()) {
 		return false;
 	}
+	std::vector<uint64_t> readbacks;
+	readbacks.reserve(copies.size());
+	for (const auto& copy: copies) {
+		readbacks.push_back(
+		    Libs::HangReport::NoteReadbackRecorded(buffer_address + copy.srcOffset, copy.size));
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
 
 	auto download = m_download_buffer.MapDownload(total_size, 64);
@@ -206,12 +213,15 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	                           vk::PipelineStageFlagBits::eHost,
 	                       {}, 0, nullptr, 1, &after, 0, nullptr);
 	auto publish = [total_size, buffer_address, copies = std::move(copies),
-	                download = std::move(download)] {
+	                download = std::move(download), readbacks = std::move(readbacks)] {
 		download.buffer->Invalidate(download.offset, total_size);
 		for (const auto& copy: copies) {
 			Libs::LibKernel::Memory::WriteBacking(
 			    buffer_address + copy.srcOffset,
 			    download.mapped + (copy.dstOffset - download.offset), copy.size);
+		}
+		for (const auto id: readbacks) {
+			Libs::HangReport::NoteReadbackPublished(id);
 		}
 	};
 	if constexpr (async) {

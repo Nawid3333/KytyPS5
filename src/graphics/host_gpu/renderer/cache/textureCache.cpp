@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/memory.h"
+#include "libs/hangReport.h"
 
 #include <algorithm>
 #include <array>
@@ -1942,10 +1943,12 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
+	const auto readback = Libs::HangReport::NoteReadbackRecorded(range.address, range.size);
 	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range,
-	                                    trapped = m_readback_storage_images] {
+	                                    trapped = m_readback_storage_images, readback] {
 		download.buffer->Invalidate(download.offset, range.size);
 		LibKernel::Memory::WriteBacking(range.address, download.mapped, range.size);
+		Libs::HangReport::NoteReadbackPublished(readback);
 		if (trapped) {
 			m_page_manager.UpdatePageWatchers<false, true>(range.address, range.size);
 			// Priority operations run in queue order, so this write-back is the oldest.

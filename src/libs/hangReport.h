@@ -109,6 +109,41 @@ inline void NoteGpuWrite(int queue, GpuWriteKind kind, uint64_t address, uint64_
 	g_gpu_write_count.store(count + 1, std::memory_order_release);
 }
 
+inline constexpr uint64_t READBACK_PENDING = ~0ull;
+
+struct Readback {
+	std::atomic<uint64_t> id {READBACK_PENDING};
+	std::atomic<uint64_t> address {0};
+	std::atomic<uint64_t> size {0};
+	std::atomic<uint64_t> recorded_at {0};
+	std::atomic<uint64_t> published_at {READBACK_PENDING};
+};
+
+inline constexpr size_t      READBACK_RING = 4096;
+inline Readback              g_readbacks[READBACK_RING];
+inline std::atomic<uint64_t> g_readback_count {0};
+
+inline uint64_t NoteReadbackRecorded(uint64_t address, uint64_t size) {
+	const auto id       = g_readback_count.fetch_add(1, std::memory_order_relaxed);
+	auto&      readback = g_readbacks[id % READBACK_RING];
+	readback.id.store(READBACK_PENDING, std::memory_order_relaxed);
+	readback.address.store(address, std::memory_order_relaxed);
+	readback.size.store(size, std::memory_order_relaxed);
+	readback.recorded_at.store(g_gpu_write_count.load(std::memory_order_acquire),
+	                           std::memory_order_relaxed);
+	readback.published_at.store(READBACK_PENDING, std::memory_order_relaxed);
+	readback.id.store(id, std::memory_order_release);
+	return id;
+}
+
+inline void NoteReadbackPublished(uint64_t id) {
+	auto& readback = g_readbacks[id % READBACK_RING];
+	if (readback.id.load(std::memory_order_acquire) == id) {
+		readback.published_at.store(g_gpu_write_count.load(std::memory_order_acquire),
+		                            std::memory_order_relaxed);
+	}
+}
+
 void Start();
 
 } // namespace Libs::HangReport

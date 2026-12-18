@@ -67,12 +67,53 @@ const char* GpuWriteName(GpuWriteKind kind) {
 	}
 }
 
+void ReportReadbacks(uint64_t address, uint64_t last_write) {
+	const auto total    = g_readback_count.load(std::memory_order_acquire);
+	const auto scanned  = total < READBACK_RING ? total : READBACK_RING;
+	uint64_t   covering = 0;
+	uint64_t   stale    = 0;
+	uint64_t   pending  = 0;
+	for (uint64_t back = 1; back <= scanned; back++) {
+		const auto  id       = total - back;
+		const auto& readback = g_readbacks[id % READBACK_RING];
+		if (readback.id.load(std::memory_order_acquire) != id) {
+			continue;
+		}
+		const auto from = readback.address.load(std::memory_order_relaxed);
+		const auto size = readback.size.load(std::memory_order_relaxed);
+		if (from >= address + 8 || from + size <= address) {
+			continue;
+		}
+		const auto recorded  = readback.recorded_at.load(std::memory_order_relaxed);
+		const auto published = readback.published_at.load(std::memory_order_relaxed);
+		if (covering++ == 0) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[HANG] gpu label 0x{:016x}: latest covering readback {} of the last {}: "
+			    "addr=0x{:016x} size=0x{:x} recorded after label write {} published {}\n",
+			    address, back, scanned, from, size, recorded,
+			    published == READBACK_PENDING ? std::string("not yet")
+			                                  : fmt::format("after label write {}", published)));
+		}
+		pending += published == READBACK_PENDING ? 1 : 0;
+		stale += last_write != READBACK_PENDING && recorded <= last_write && last_write < published
+		             ? 1
+		             : 0;
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[HANG] gpu label 0x{:016x}: {} of the last {} readbacks ({} in all) cover it, {} "
+	    "recorded before and published after its last label write {}, {} not yet published\n",
+	    address, covering, scanned, total, stale,
+	    last_write != READBACK_PENDING ? std::to_string(last_write) : std::string("(none)"),
+	    pending));
+}
+
 void ReportWrites(uint64_t address) {
-	const auto total   = g_gpu_write_count.load(std::memory_order_acquire);
-	const auto scanned = total < GPU_WRITE_RING ? total : GPU_WRITE_RING;
-	uint64_t   matches = 0;
-	uint64_t   dropped = 0;
-	uint64_t   modified = 0;
+	const auto total      = g_gpu_write_count.load(std::memory_order_acquire);
+	const auto scanned    = total < GPU_WRITE_RING ? total : GPU_WRITE_RING;
+	uint64_t   matches    = 0;
+	uint64_t   dropped    = 0;
+	uint64_t   modified   = 0;
+	uint64_t   last_write = READBACK_PENDING;
 	for (uint64_t back = 1; back <= scanned; back++) {
 		const auto& write = g_gpu_writes[(total - back) % GPU_WRITE_RING];
 		const auto  to    = write.address.load(std::memory_order_relaxed);
@@ -83,6 +124,7 @@ void ReportWrites(uint64_t address) {
 		dropped += kind == GpuWriteKind::ReleaseMemDropped ? 1 : 0;
 		modified += write.gpu_modified.load(std::memory_order_relaxed);
 		if (matches++ == 0) {
+			last_write = total - back;
 			Log::WriteToConsoleAndLog(
 			    fmt::format("[HANG] gpu label 0x{:016x}: latest write {} of the last {} label "
 			                "writes: {} queue=0x{:02x} "
@@ -99,6 +141,7 @@ void ReportWrites(uint64_t address) {
 	                "writes ({} in all) touch it, {} dropped, {} into GPU-modified "
 	                "bytes\n",
 	                address, matches, scanned, total, dropped, modified));
+	ReportReadbacks(address, last_write);
 }
 
 void ReportGpu(const uint64_t* checks_at_flip) {
