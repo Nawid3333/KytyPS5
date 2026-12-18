@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/treeTrace.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -395,9 +396,42 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	RebindImages(bindings);
 	BindSharedMemory(m_context, input_info, bindings);
+	TreeTrace::Dispatch             tree_dispatch;
+	std::vector<TreeTrace::Binding> tree_bindings;
+	const bool                      tree_traced = TreeTrace::Watches(program.shader_hash);
+	if (tree_traced) {
+		tree_dispatch.hash = program.shader_hash;
+		tree_dispatch.tick = m_context.GetCommandScheduler().CurrentTick();
+		tree_dispatch.sources.resize(bindings.buffer_sources.size());
+		for (const auto& resource: program.info.buffers) {
+			if (resource.descriptor_index == UINT32_MAX) {
+				continue;
+			}
+			const auto& from = bindings.buffer_sources[resource.descriptor_index];
+			auto&       to   = tree_dispatch.sources[resource.descriptor_index];
+			to.address       = from.address;
+			to.size          = from.size;
+			to.written       = resource.written;
+			to.gpu_dirty     = from.size != 0 &&
+			               m_context.GetBufferCache().HasGpuDirtyBytes(from.address, from.size);
+		}
+		TreeTrace::Begin(tree_dispatch, sh_ctx.GetCs().cs_regs.data_addr, resources.user_data,
+		                 resources.flattened_srt);
+	}
 	RebindBuffers(bindings);
+	for (size_t i = 0; tree_traced && i < bindings.buffers.size(); i++) {
+		const auto& info = bindings.buffers[i];
+		const auto  size = bindings.buffer_sources[i].size;
+		tree_bindings.push_back(!info.buffer || size == 0
+		                            ? TreeTrace::Binding {}
+		                            : TreeTrace::Binding {info.buffer,
+		                                                  info.offset + info.range - size});
+	}
 
 	const auto vk_buffer = buffer.Handle();
+	if (tree_traced) {
+		TreeTrace::CopyBefore(vk_buffer, tree_dispatch, tree_bindings);
+	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	if (HasStorageWrites(input_info, bindings)) {
@@ -497,6 +531,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	// The removed host fence also ordered read-only dispatches before later writers.
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (tree_traced) {
+		TreeTrace::CopyAfter(vk_buffer, tree_dispatch, tree_bindings);
+	}
 	ResetBindings();
 }
 

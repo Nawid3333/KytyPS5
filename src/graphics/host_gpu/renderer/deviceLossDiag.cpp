@@ -2,6 +2,7 @@
 
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/treeTrace.h"
 
 #include <algorithm>
 #include <array>
@@ -168,6 +169,7 @@ void ReportNvCheckpoints() {
 
 void Init(GraphicContext& graphics) {
 	g_graphics = &graphics;
+	TreeTrace::Init(graphics);
 	if (graphics.amd_buffer_marker_enabled) {
 		CreateMarkerBuffer(graphics);
 	}
@@ -257,6 +259,7 @@ void Report(const char* where, vk::Result result, uint64_t known_gpu_tick) {
 		                  id == focus ? "   <== first unfinished" : ""));
 	}
 	Write("[DEVLOST] ===== end =====\n");
+	TreeTrace::Report();
 }
 
 } // namespace Libs::Graphics::DeviceLossDiag
