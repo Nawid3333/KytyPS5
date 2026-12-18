@@ -1074,6 +1074,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			            "continuing draw (primitive=%u indexed=%u)\n",
 			            static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed);
 		}
+		if (primitive_restart_enable && draw.indexed) {
+			const Common::FidelityCensus::Scope census(
+			    "MS", state.vertex_info[0].stage.module->info.shader_hash);
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::MeshRestartIgnored);
+		}
 		if (mesh.primitives_per_group == 0) {
 			EXIT("unsupported mesh draw: primitive=%u indexed=%u restart=%u\n",
 			     static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed, primitive_restart_enable);
