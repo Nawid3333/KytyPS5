@@ -2,20 +2,38 @@
 #define KYTY_LIBS_HANG_REPORT_H_
 
 #include "libs/labelTimeline.h"
+#include "libs/labelWriters.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <vector>
 
 namespace Libs::HangReport {
 
+inline int64_t CallTimeUs() {
+	return std::chrono::duration_cast<std::chrono::microseconds>(
+	           std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
 struct CallSlot {
+	struct Call {
+		const char* library  = nullptr;
+		const char* function = nullptr;
+		uint64_t    caller   = 0;
+		int64_t     time_us  = 0;
+	};
+
+	static constexpr size_t LAST_CALLS = 256;
+
 	std::atomic<const char*> library {nullptr};
 	std::atomic<const char*> function {nullptr};
 	std::atomic<uint64_t>    calls {0};
 	int                      thread_id = 0;
 	char                     name[32]  = {};
+	Call                     last[LAST_CALLS] {};
 };
 
 using Identify = void (*)(CallSlot* slot);
@@ -36,14 +54,16 @@ inline void RegisterThread() {
 	g_slots.push_back(slot);
 }
 
-inline void NoteCall(const char* library, const char* function) {
+inline void NoteCall(const char* library, const char* function, const void* caller) {
 	if (g_slot == nullptr) {
 		RegisterThread();
 	}
 	g_slot->library.store(library, std::memory_order_relaxed);
 	g_slot->function.store(function, std::memory_order_relaxed);
-	g_slot->calls.store(g_slot->calls.load(std::memory_order_relaxed) + 1,
-	                    std::memory_order_relaxed);
+	const auto count = g_slot->calls.load(std::memory_order_relaxed);
+	g_slot->last[count % CallSlot::LAST_CALLS] = {library, function,
+	                                              reinterpret_cast<uint64_t>(caller), CallTimeUs()};
+	g_slot->calls.store(count + 1, std::memory_order_relaxed);
 }
 
 inline void NoteFlip() {
@@ -188,12 +208,16 @@ inline void NoteLabelWrite(int queue, uint64_t address, uint32_t value,
 }
 
 inline void CheckLabels(int queue, uint32_t where) {
+	ExcludeCurrentThreadFromLabelWriters();
 	const auto packets = g_cp_packets.fetch_add(1, std::memory_order_relaxed);
 	g_label_timeline.DropStale(g_flips.load(std::memory_order_relaxed));
 	for (auto& label: g_label_timeline.Labels()) {
 		const auto seen = *reinterpret_cast<const volatile uint32_t*>(label.address);
 		if (seen != label.value) {
 			PushLabelEvent(LabelEventKind::Change, label.address, queue, where, label.value, seen);
+			if (seen == 0) {
+				WatchLabelWriters(label.address);
+			}
 			label.value = seen;
 		}
 	}

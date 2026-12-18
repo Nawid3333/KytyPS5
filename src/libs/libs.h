@@ -34,7 +34,7 @@
 
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define PRINT_NAME()                                                                               \
-	Libs::HangReport::NoteCall(g_library, __func__);                                               \
+	Libs::HangReport::NoteCall(g_library, __func__, __builtin_return_address(0));                  \
 	if (PRINT_NAME_ENABLED) {                                                                      \
 		Libs::PrintName(g_library, g_module, __func__);                                              \
 	}

@@ -4,6 +4,7 @@
 #include "common/threads.h"
 #include "kernel/pthread.h"
 
+#include <algorithm>
 #include <chrono>
 #include <fmt/format.h>
 #include <mutex>
@@ -266,6 +267,34 @@ void ReportGpu(const uint64_t* checks_at_flip) {
 	}
 }
 
+void ReportLastCalls(const std::vector<CallSlot*>& slots, const std::vector<Seen>& seen,
+                     int64_t stall_start) {
+	constexpr uint64_t SHOWN = 24;
+	const auto         now   = CallTimeUs();
+	for (size_t index = 0; index < slots.size(); index++) {
+		if (seen[index].last_active < stall_start - RECENT_SECONDS) {
+			continue;
+		}
+		const auto* slot  = slots[index];
+		const auto  count = slot->calls.load(std::memory_order_relaxed);
+		for (uint64_t back = std::min(SHOWN, count); back > 0; back--) {
+			const auto call = slot->last[(count - back) % CallSlot::LAST_CALLS];
+			if (call.function != nullptr) {
+				Log::WriteToConsoleAndLog(fmt::format("[CALLS] thread={} -{}us {}::{} from 0x{:x}\n",
+				                                      slot->thread_id, now - call.time_us, call.library,
+				                                      call.function, call.caller));
+			}
+		}
+	}
+}
+
+void ReportLabelWriters() {
+	constexpr size_t SHOWN = 40;
+	for (const auto& line: DescribeLabelWriters(SHOWN)) {
+		Log::WriteToConsoleAndLog(fmt::format("[WRITER] {}\n", line));
+	}
+}
+
 void Watch() {
 	std::vector<Seen> seen;
 	uint64_t          checks_at_flip[GPU_WAIT_QUEUES] = {};
@@ -304,6 +333,8 @@ void Watch() {
 		if (!reported && flips != 0 && tick - stall_start >= STALL_SECONDS) {
 			Report(slots, seen, tick, stall_start, flips);
 			ReportGpu(checks_at_flip);
+			ReportLabelWriters();
+			ReportLastCalls(slots, seen, stall_start);
 			reported = true;
 		}
 	}
@@ -321,6 +352,7 @@ void IdentifyThread(CallSlot* slot) {
 void Start() {
 	if (!g_started.exchange(true)) {
 		g_identify.store(IdentifyThread, std::memory_order_release);
+		StartLabelWriters();
 		std::thread(Watch).detach();
 	}
 }
