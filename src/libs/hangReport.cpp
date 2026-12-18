@@ -191,10 +191,11 @@ void ReportWrites(uint64_t address) {
 	ReportLabelChanges(address, last_write);
 }
 
-const char* LabelEventName(LabelEventKind kind) {
+const char* LabelEventName(LabelEventKind kind, uint32_t where) {
 	switch (kind) {
 		case LabelEventKind::Write: return "cp-write";
-		case LabelEventKind::Change: return "changed-by-other";
+		case LabelEventKind::Change:
+			return where < LABEL_CHECK_RUN_START ? "changed-during-packet" : "changed-between-packets";
 		case LabelEventKind::WaitBlocked: return "wait-blocked";
 		case LabelEventKind::WaitPassed: return "wait-passed";
 		case LabelEventKind::Submit: return "submit";
@@ -219,7 +220,7 @@ void ReportTimeline(uint64_t address) {
 	for (const auto& event: events) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "[LABEL] {:+10d} us {} queue=0x{:02x} 0x{:x} -> 0x{:x} where=0x{:x} flip={} packet={}\n",
-		    event.time_us - last, LabelEventName(event.kind), event.queue, event.old_value,
+		    event.time_us - last, LabelEventName(event.kind, event.where), event.queue, event.old_value,
 		    event.value, event.where, event.flips, event.packets));
 	}
 	size_t shown = 0;
@@ -233,7 +234,7 @@ void ReportTimeline(uint64_t address) {
 			words += fmt::format("{}{:08x}", i == event->context_at ? " >" : " ", event->context[i]);
 		}
 		Log::WriteToConsoleAndLog(fmt::format("[LABEL] packets around {} at {:+d} us:{}\n",
-		                                      LabelEventName(event->kind), event->time_us - last,
+		                                      LabelEventName(event->kind, event->where), event->time_us - last,
 		                                      words));
 	}
 }

@@ -51,7 +51,7 @@ public:
 	};
 
 	static constexpr size_t   MAX_LABELS  = 64;
-	static constexpr uint64_t STALE_FLIPS = 120;
+	static constexpr uint64_t STALE_FLIPS = 8;
 	static constexpr size_t MAX_EVENTS = 4096;
 
 	void Push(LabelEvent event, std::span<const uint32_t> commands = {}, size_t offset = 0) {

@@ -341,7 +341,8 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 	    written != 0 && m_renderer.GetBufferCache().IsRegionGpuModified(dst, written));
 	if (dw_num != 0) {
 		const auto [commands, offset] = CurrentPacket();
-		Libs::HangReport::NoteLabelWrite(m_interrupt_event_id, dst, src[0], commands, offset);
+		Libs::HangReport::NoteLabelWrite(m_interrupt_event_id, dst,
+		                                 src[write_one_address ? dw_num - 1 : 0], commands, offset);
 	}
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
