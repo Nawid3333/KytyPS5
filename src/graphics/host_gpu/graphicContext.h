@@ -31,6 +31,8 @@ struct GraphicContext {
 	bool                               device_fault_enabled                  = false;
 	bool                               nv_checkpoints_enabled                = false;
 	bool                               amd_buffer_marker_enabled             = false;
+	bool                               external_memory_host_enabled          = false;
+	uint64_t                           imported_guest_memory                 = 0;
 	bool                               compute_subgroup_size_control_enabled = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
 	bool                               attachment_feedback_loop_enabled      = false;

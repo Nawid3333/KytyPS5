@@ -114,28 +114,78 @@ void BufferCache::ChangeRegister(BufferId id) {
 			m_page_table[page] = {};
 		}
 	}
-	const auto size_pages = pages.last_exclusive - pages.first;
-	const auto table_offset = PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress);
 	if constexpr (insert) {
 		m_buffers.emplace(buffer.CpuAddress(), id);
 		m_total_used_memory += buffer.Size();
 		buffer.lru_id = m_lru_cache.Insert(id, m_gc_tick);
-		std::vector<vk::DeviceAddress> addresses;
-		addresses.reserve(size_pages);
-		for (uint64_t i = 0; i < size_pages; ++i) {
-			addresses.push_back(buffer.BufferDeviceAddress() + (i << CACHING_PAGEBITS));
-		}
-		WriteDataBuffer(m_bda_pagetable_buffer, table_offset,
-		                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
+		WriteBdaEntries(buffer, BDA_ACCESSED_BIT);
 		QueueBdaSync(buffer.CpuAddress(), buffer.Size());
 	} else {
 		m_buffers.erase(m_buffers.find(buffer.CpuAddress()));
 		m_total_used_memory -= buffer.Size();
 		m_lru_cache.Free(buffer.lru_id);
-		m_bda_pagetable_buffer.Fill(table_offset,
-		                            size_pages * sizeof(vk::DeviceAddress), 0);
+		m_bda_pagetable_buffer.Fill(
+		    PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress),
+		    (pages.last_exclusive - pages.first) * sizeof(vk::DeviceAddress), 0);
+		m_guest_entries.Subtract(buffer.CpuAddress(), buffer.Size());
+		QueueBdaSync(buffer.CpuAddress(), buffer.Size());
 		buffer.is_deleted = true;
 	}
+}
+
+void BufferCache::WriteBdaEntries(const Buffer& buffer, vk::DeviceAddress accessed_bit) {
+	std::vector<vk::DeviceAddress> entries(buffer.Size() >> CACHING_PAGEBITS);
+	for (size_t page = 0; page < entries.size(); ++page) {
+		entries[page] = (buffer.BufferDeviceAddress() + (page << CACHING_PAGEBITS)) | accessed_bit;
+	}
+	WriteBdaEntries(buffer.CpuAddress(), entries);
+}
+
+void BufferCache::WriteBdaEntries(uint64_t vaddr, std::span<const vk::DeviceAddress> entries) {
+	WriteDataBuffer(m_bda_pagetable_buffer, PageIndex(vaddr) * sizeof(vk::DeviceAddress),
+	                entries.data(), entries.size_bytes());
+}
+
+void BufferCache::WriteGuestEntries(uint64_t begin, uint64_t end, bool mapped) {
+	std::vector<vk::DeviceAddress> entries;
+	const auto                     write_before = [&](uint64_t page) {
+		if (!entries.empty()) {
+			WriteBdaEntries(page - entries.size() * CACHING_PAGESIZE, entries);
+			entries.clear();
+		}
+	};
+	for (auto page = begin; page < end; page += CACHING_PAGESIZE) {
+		const auto* owner = m_page_table.Find(page >> PageTable::kPageBits);
+		if (owner != nullptr && *owner) {
+			write_before(page);
+			continue;
+		}
+		const auto offset = mapped ? LibKernel::Memory::BackingOffset(page) : std::nullopt;
+		entries.push_back(offset ? m_guest_memory.Address(*offset) : 0);
+	}
+	write_before(end);
+}
+
+void BufferCache::UnmapMemory(uint64_t vaddr, uint64_t size) {
+	if (m_scheduler.Active()) {
+		m_guest_entries.ForEachInRange(vaddr, size, [this](uint64_t begin, uint64_t end) {
+			WriteGuestEntries(begin, end, false);
+		});
+	}
+	m_guest_entries.Subtract(vaddr, size);
+}
+
+bool BufferCache::MarkBdaAccess(uint64_t vaddr) {
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	if (owner == nullptr || !*owner) {
+		return false;
+	}
+	auto& buffer = m_slot_buffers[*owner];
+	TouchBuffer(buffer);
+	if (std::exchange(buffer.bda_watch_tick, std::nullopt)) {
+		WriteBdaEntries(buffer, BDA_ACCESSED_BIT);
+	}
+	return true;
 }
 
 void BufferCache::TouchBuffer(const Buffer& buffer) {
@@ -231,7 +281,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
       m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
                              BDA_PAGETABLE_SIZE),
-      m_memory_tracker(page_manager),
+      m_memory_tracker(page_manager), m_guest_memory(graphics),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 512 * MiB),
       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
@@ -675,7 +725,24 @@ void BufferCache::RunGarbageCollector() {
 
 	const bool     aggressive = m_total_used_memory >= m_critical_gc_memory;
 	const uint64_t age        = std::min<uint64_t>(aggressive ? 80 : 160, tick);
+	const uint64_t watch_age  = aggressive ? 40 : 80;
 	const size_t   limit      = aggressive ? 64 : 32;
+
+	if (m_bda_used) {
+		size_t watch_count = 0;
+		m_lru_cache.ForEachItemBelow(tick - std::min(watch_age, tick), [&](BufferId id) {
+			auto& buffer = m_slot_buffers[id];
+			if (buffer.bda_watch_tick) {
+				return false;
+			}
+			buffer.bda_watch_tick = tick;
+			WriteBdaEntries(buffer, 0);
+			return ++watch_count == limit;
+		});
+		if (HasUnreportedPages()) {
+			return;
+		}
+	}
 
 	std::vector<BufferId> dirty_buffers;
 	size_t                retire_count = 0;
@@ -685,6 +752,9 @@ void BufferCache::RunGarbageCollector() {
 		                                           buffer.Size(), "garbage collection");
 		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
 		if (dirty && !aggressive) {
+			return false;
+		}
+		if (m_bda_used && (!buffer.bda_watch_tick || tick - *buffer.bda_watch_tick < watch_age)) {
 			return false;
 		}
 		if (dirty) {
@@ -726,6 +796,7 @@ void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
+	m_bda_used        = true;
 	const auto queued = [this] {
 		std::lock_guard lock(m_bda_sync_mutex);
 		return std::exchange(m_bda_sync, {});
@@ -735,6 +806,13 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	uint64_t                    total_size = 0;
 	queued.ForEach([&](uint64_t begin, uint64_t end) {
 		mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
+			const auto first_page = Common::AlignDown(start, CACHING_PAGESIZE);
+			const auto last_page  = Common::AlignUp(finish, CACHING_PAGESIZE);
+			if (m_guest_memory.Available() &&
+			    !m_guest_entries.Contains(first_page, last_page - first_page)) {
+				WriteGuestEntries(first_page, last_page, true);
+				m_guest_entries.Add(first_page, last_page - first_page);
+			}
 			auto it = m_buffers.upper_bound(start);
 			if (it != m_buffers.begin()) {
 				--it;

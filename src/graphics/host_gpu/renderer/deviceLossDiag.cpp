@@ -5,6 +5,7 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/hostMemory.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
@@ -252,8 +253,17 @@ void SaveShader(uint64_t hash) {
 	for (size_t i = 0; i < ranges.size(); i++) {
 		const auto&           range = ranges[i];
 		std::vector<uint32_t> words(range.size_bytes / sizeof(uint32_t));
-		if (words.empty() ||
-		    !LibKernel::Memory::TryReadBacking(range.addr, words.data(), range.size_bytes)) {
+		uint64_t              readable_size = 0;
+		bool                  readable      = !words.empty() &&
+		    LibKernel::Memory::TryReadBacking(range.addr, words.data(), range.size_bytes);
+		if (!readable && !words.empty() &&
+		    HostMemoryQueryReadable(range.addr, range.size_bytes, readable_size) &&
+		    readable_size == range.size_bytes) {
+			std::memcpy(words.data(), reinterpret_cast<const void*>(range.addr),
+			            words.size() * sizeof(uint32_t));
+			readable = true;
+		}
+		if (!readable) {
 			Write(
 			    fmt::format("[DEVLOST] shader 0x{:016x}: guest code at 0x{:016x} is not readable\n",
 			                hash, range.addr));

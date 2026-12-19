@@ -806,6 +806,15 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
+std::span<uint8_t> BackingStore() {
+	return {reinterpret_cast<uint8_t*>(g_guest_address_space->GetBackingBase()),
+	        g_guest_address_space->GetBackingSize()};
+}
+
+std::optional<uint64_t> BackingOffset(uint64_t vaddr) {
+	return g_guest_address_space->BackingOffset(vaddr);
+}
+
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread()) {
