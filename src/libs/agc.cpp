@@ -11,6 +11,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/renderer/cache/ownershipCensus.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
@@ -88,7 +89,12 @@ void Shutdown() {
 	AgcDriver::ReleaseDmem();
 	VideoOut::VideoOutShutdown();
 	WindowShutdown();
+	OwnershipCensus::Report();
 	g_renderer = nullptr;
+}
+
+void ReportOwnershipCensus() {
+	OwnershipCensus::Report();
 }
 
 void GraphicsDbgDumpDcb(const char* type, uint32_t num_dw, const uint32_t* cmd_buffer) {

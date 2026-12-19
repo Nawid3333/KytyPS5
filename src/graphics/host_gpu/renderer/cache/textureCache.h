@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+#include "graphics/host_gpu/renderer/cache/ownershipCensus.h"
 #include "graphics/host_gpu/renderer/cache/resolveStamp.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -80,6 +81,10 @@ public:
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
+	// Tester builds only: the first GPU-modified image overlapping the range, or false.
+	[[nodiscard]] bool CensusGpuModifiedImage(uint64_t address, uint64_t size, ImageInfo& info);
+	// Tester builds only: the size of the HTile range at the address and its depth image, or 0.
+	[[nodiscard]] uint64_t CensusMetaSize(uint64_t address, ImageInfo& info);
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);

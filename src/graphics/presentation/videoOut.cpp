@@ -12,6 +12,7 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/renderer/cache/ownershipCensus.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -909,6 +910,10 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 		cfg.flip_status.gcQueueNum++;
 	}
 
+	static std::atomic<uint32_t> census_flips {0};
+	if (census_flips.fetch_add(1, std::memory_order_relaxed) % 3000 == 2999) {
+		Libs::Graphics::OwnershipCensus::Report();
+	}
 	return true;
 }
 

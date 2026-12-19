@@ -1109,6 +1109,9 @@ void TextureCache::InitializeImage(ImageId id) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
+			if (image.IsGpuModified()) {
+				OwnershipCensus::Record(OwnershipCensus::Case::EUpload, image.info);
+			}
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
@@ -2060,7 +2063,13 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
 		if (image.info.data.address != address) {
+			if (image.IsGpuModified()) {
+				OwnershipCensus::Record(OwnershipCensus::Case::B2, image.info);
+			}
 			return;
+		}
+		if (image.IsGpuModified() && size < image.info.data.size) {
+			OwnershipCensus::Record(OwnershipCensus::Case::B3, image.info);
 		}
 		image.ClearGpuModified();
 		image.MarkBufferModified();
@@ -2144,6 +2153,9 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	for (const auto id: image_ids) {
 		auto& owner = m_slot_images[id];
 		if (owner.Overlaps(address, size)) {
+			if (owner.IsGpuModified()) {
+				OwnershipCensus::Record(OwnershipCensus::Case::E, owner.info);
+			}
 			owner.MarkCpuDirty();
 			UntrackImage(id);
 			continue;
@@ -2203,6 +2215,34 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 		return true;
 	});
 	return registered;
+}
+
+uint64_t TextureCache::CensusMetaSize(uint64_t address, ImageInfo& info) {
+	std::scoped_lock lock {m_lock};
+	const auto       found = m_surface_metas.find(address);
+	if (found == m_surface_metas.end()) {
+		return 0;
+	}
+	auto owner = m_slot_images.try_get(found->second.owner);
+	if (owner == nullptr) {
+		return 0;
+	}
+	info = owner->info;
+	return info.metadata.range.size;
+}
+
+bool TextureCache::CensusGpuModifiedImage(uint64_t address, uint64_t size, ImageInfo& info) {
+	std::scoped_lock lock {m_lock};
+	bool             found = false;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		if (!image.IsGpuModified()) {
+			return false;
+		}
+		info  = image.info;
+		found = true;
+		return true;
+	});
+	return found;
 }
 
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
