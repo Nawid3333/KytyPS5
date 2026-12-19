@@ -14,7 +14,8 @@
 
 namespace Libs::Graphics::OwnershipCensus {
 
-enum class Case : uint8_t { A, B2, B3, D, E, EUpload, H, Count };
+// BcWrite: the guest writes a compressed texture in a way the host has no raw view for; BcCopy: raw and BC image swap bytes.
+enum class Case : uint8_t { A, B2, B3, D, E, EUpload, H, BcWrite, BcCopy, Count };
 
 inline constexpr size_t kCases       = static_cast<size_t>(Case::Count);
 inline constexpr size_t kMaxExamples = 8;
@@ -73,10 +74,13 @@ inline void Record(Case c, const ImageInfo& info, uint64_t shader_hash = 0) noex
 
 inline void Report() {
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "[OWNER] A={} B2={} B3={} D={} E={} EUpload={} H={}\n", Count(Case::A), Count(Case::B2),
+	    "[OWNER] A={} B2={} B3={} D={} E={} EUpload={} H={} BcWrite={} "
+	    "BcCopy={}\n",
+	    Count(Case::A), Count(Case::B2),
 	    Count(Case::B3), Count(Case::D), Count(Case::E), Count(Case::EUpload),
-	    Count(Case::H)));
-	constexpr std::array<const char*, kCases> names {"A", "B2", "B3", "D", "E", "EUpload", "H"};
+	    Count(Case::H), Count(Case::BcWrite), Count(Case::BcCopy)));
+	constexpr std::array<const char*, kCases> names {"A", "B2", "B3", "D", "E", "EUpload", "H",
+	                                                  "BcWrite", "BcCopy"};
 	for (size_t c = 0; c < kCases; c++) {
 		for (size_t i = 0; i < kMaxExamples; i++) {
 			auto&    example = Detail::g_examples[c][i];

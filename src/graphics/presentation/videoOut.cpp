@@ -911,7 +911,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	}
 
 	static std::atomic<uint32_t> census_flips {0};
-	if (census_flips.fetch_add(1, std::memory_order_relaxed) % 3000 == 2999) {
+	if (census_flips.fetch_add(1, std::memory_order_relaxed) % 600 == 599) {
 		Libs::Graphics::OwnershipCensus::Report();
 	}
 	return true;

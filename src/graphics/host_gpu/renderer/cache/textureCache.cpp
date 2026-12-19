@@ -818,6 +818,7 @@ bool Publish(TextureCache& cache, Image& image) {
 
 void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id, bool keep_cached) {
 	auto& cached = cache.m_slot_images[cached_id];
+	OwnershipCensus::Record(OwnershipCensus::Case::BcCopy, cached.info);
 	auto* merged = merged_id ? &cache.m_slot_images[merged_id] : nullptr;
 	cache.MarkDirtyIfEdgesModified(cached);
 	// PS5 raw block images can span several packed BC mips. Transfer their complete
@@ -853,6 +854,9 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	const bool block_alias = BcAlias::Matches(requested, cached.info);
 	if (block_alias && !requested.IsBlock() &&
 	    !BcAlias::HasRawView(m_graphics, cached, binding, view_levels)) {
+		if (binding != BindingType::Texture) {
+			OwnershipCensus::Record(OwnershipCensus::Case::BcWrite, cached.info);
+		}
 		BcAlias::Resolve(*this, cached_id, merged_id,
 		                 binding == BindingType::Texture &&
 		                     requested.data.address == cached.info.data.address);
