@@ -127,6 +127,8 @@ void BufferCache::ChangeRegister(BufferId id) {
 		m_bda_pagetable_buffer.Fill(
 		    PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress),
 		    (pages.last_exclusive - pages.first) * sizeof(vk::DeviceAddress), 0);
+		m_guest_entries.Subtract(buffer.CpuAddress(), buffer.Size());
+		QueueBdaSync(buffer.CpuAddress(), buffer.Size());
 		buffer.is_deleted = true;
 	}
 }
@@ -136,9 +138,41 @@ void BufferCache::WriteBdaEntries(const Buffer& buffer, vk::DeviceAddress access
 	for (size_t page = 0; page < entries.size(); ++page) {
 		entries[page] = (buffer.BufferDeviceAddress() + (page << CACHING_PAGEBITS)) | accessed_bit;
 	}
-	WriteDataBuffer(m_bda_pagetable_buffer,
-	                PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress), entries.data(),
-	                entries.size() * sizeof(vk::DeviceAddress));
+	WriteBdaEntries(buffer.CpuAddress(), entries);
+}
+
+void BufferCache::WriteBdaEntries(uint64_t vaddr, std::span<const vk::DeviceAddress> entries) {
+	WriteDataBuffer(m_bda_pagetable_buffer, PageIndex(vaddr) * sizeof(vk::DeviceAddress),
+	                entries.data(), entries.size_bytes());
+}
+
+void BufferCache::WriteGuestEntries(uint64_t begin, uint64_t end, bool mapped) {
+	std::vector<vk::DeviceAddress> entries;
+	const auto                     write_before = [&](uint64_t page) {
+		if (!entries.empty()) {
+			WriteBdaEntries(page - entries.size() * CACHING_PAGESIZE, entries);
+			entries.clear();
+		}
+	};
+	for (auto page = begin; page < end; page += CACHING_PAGESIZE) {
+		const auto* owner = m_page_table.Find(page >> PageTable::kPageBits);
+		if (owner != nullptr && *owner) {
+			write_before(page);
+			continue;
+		}
+		const auto offset = mapped ? LibKernel::Memory::BackingOffset(page) : std::nullopt;
+		entries.push_back(offset ? m_guest_memory.Address(*offset) : 0);
+	}
+	write_before(end);
+}
+
+void BufferCache::UnmapMemory(uint64_t vaddr, uint64_t size) {
+	if (m_scheduler.Active()) {
+		m_guest_entries.ForEachInRange(vaddr, size, [this](uint64_t begin, uint64_t end) {
+			WriteGuestEntries(begin, end, false);
+		});
+	}
+	m_guest_entries.Subtract(vaddr, size);
 }
 
 bool BufferCache::MarkBdaAccess(uint64_t vaddr) {
@@ -247,7 +281,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
       m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
                              BDA_PAGETABLE_SIZE),
-      m_memory_tracker(page_manager),
+      m_memory_tracker(page_manager), m_guest_memory(graphics),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 512 * MiB),
       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
@@ -772,6 +806,13 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	uint64_t                    total_size = 0;
 	queued.ForEach([&](uint64_t begin, uint64_t end) {
 		mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
+			const auto first_page = Common::AlignDown(start, CACHING_PAGESIZE);
+			const auto last_page  = Common::AlignUp(finish, CACHING_PAGESIZE);
+			if (m_guest_memory.Available() &&
+			    !m_guest_entries.Contains(first_page, last_page - first_page)) {
+				WriteGuestEntries(first_page, last_page, true);
+				m_guest_entries.Add(first_page, last_page - first_page);
+			}
 			auto it = m_buffers.upper_bound(start);
 			if (it != m_buffers.begin()) {
 				--it;

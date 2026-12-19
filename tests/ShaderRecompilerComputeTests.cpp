@@ -7627,6 +7627,122 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckBdaFirstRead() {
+    constexpr const char *name = "BdaFirstRead";
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t mapped_size = 9 * page;
+    constexpr uint64_t allocation_size = mapped_size + page;
+    constexpr uint64_t output_offset = 8 * page;
+    constexpr u32 read_offset = 4 * page;
+    constexpr int map_fixed = 0x10;
+    constexpr u32 streamed_pattern = 0x5ca1ab1eu;
+    constexpr u32 evicted_pattern = 0x0ddba11u;
+    constexpr u32 remapped_pattern = 0xfeedf00du;
+    constexpr u32 eviction_frames = 328;
+    alignas(256) static const std::array<u32, 8> code{
+        EncodeVop1(0x01, 0, 255),    read_offset,
+        EncodeVop1(0x01, 2, 6),
+        EncodeFlat0(0x0c, 2),        EncodeFlat1(1, 4, 0, 0),
+        EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(1, 0, 2),
+        0xbf810000u};
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = sizeof(code)});
+    EnsureRuntimeContext();
+    if (!m_runtime_context.external_memory_host_enabled) {
+      std::printf("[gpu]     %-32s skipped, no VK_EXT_external_memory_host\n", name);
+      return;
+    }
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, page, 0,
+                &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, mapped_size, 0x33, 0, direct,
+                                                         page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    const auto source = base + read_offset;
+    const auto output = base + output_offset;
+    std::fill_n(static_cast<u32 *>(mapped), mapped_size / sizeof(u32), 0u);
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, mapped_size);
+    shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                         .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                         .wave_size = 64, .user_sgpr = 7});
+    const std::array<u32, 7> user_data{
+        static_cast<u32>(output), static_cast<u32>(output >> 32u) | (4u << 16u), page / 4u,
+        0x00014004u, static_cast<u32>(base), static_cast<u32>(base >> 32u), 0};
+    for (u32 i = 0; i < user_data.size(); ++i) {
+      shaders.SetCsUserSgpr(i, user_data[i]);
+    }
+    const auto end_frame = [&] {
+      context.RunGarbageCollector();
+      scheduler.Finish();
+    };
+    u32 reads = 0;
+    const auto require_read = [&](const char *stage, u32 expected) {
+      Require(name, stage, !cache.IsRegionRegistered(source, page),
+              "the page already has a buffer, so this is not its first read");
+      shaders.SetCsUserSgpr(6, reads);
+      context.GetRenderExecutor().DispatchDirect(scheduler.Current(), 1, 1, 1, 0x41u, false);
+      end_frame();
+      u32 value = ~expected;
+      cache.ReadMemory(output + reads * sizeof(u32), sizeof(u32), false);
+      Require(name, stage,
+              LibKernel::Memory::TryReadBacking(output + reads * sizeof(u32), &value,
+                                                sizeof(value)),
+              "the result could not be read back");
+      Require(name, stage, value == expected,
+              "the shader read " + std::to_string(value) + ", not " + std::to_string(expected));
+      ++reads;
+      end_frame();
+      Require(name, stage, cache.IsRegionRegistered(source, page),
+              "the first read did not give the page a buffer");
+    };
+    const auto evict = [&] {
+      BufferCacheTestAccess::SetGarbageCollectionThresholds(
+          cache, 0, std::numeric_limits<uint64_t>::max());
+      for (u32 frame = 0; frame < eviction_frames; ++frame) {
+        end_frame();
+      }
+    };
+
+    *reinterpret_cast<u32 *>(source) = streamed_pattern;
+    require_read("first read of a page the CPU filled", streamed_pattern);
+    evict();
+    *reinterpret_cast<u32 *>(source) = evicted_pattern;
+    require_read("first read after an eviction", evicted_pattern);
+    evict();
+
+    context.UnmapMemory(source, page);
+    void *remapped = reinterpret_cast<void *>(source);
+    Require(name, "remap",
+            LibKernel::Memory::KernelMunmap(source, page) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&remapped, page, 0x33, map_fixed,
+                                                         direct + mapped_size, page) == 0 &&
+                remapped == reinterpret_cast<void *>(source),
+            "the page could not be mapped to other memory");
+    *reinterpret_cast<u32 *>(source) = remapped_pattern;
+    context.MapMemory(source, page);
+    require_read("first read after a remap", remapped_pattern);
+
+    context.UnmapMemory(base, mapped_size);
+    scheduler.Finish();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, mapped_size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, allocation_size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckBdaPageTableUploads() {
     constexpr const char *name = "BdaPageTableUploads";
     constexpr uintptr_t base = 0x0000000207b00000ull;
@@ -25440,6 +25556,15 @@ private:
       device_extensions.push_back(
           VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
       device_extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+    }
+    const auto available_extensions =
+        m_physical_device.enumerateDeviceExtensionProperties().value;
+    m_runtime_context.external_memory_host_enabled =
+        std::ranges::any_of(available_extensions, [](const auto &extension) {
+          return std::strcmp(extension.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0;
+        });
+    if (m_runtime_context.external_memory_host_enabled) {
+      device_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     }
     device_info.enabledExtensionCount =
         static_cast<uint32_t>(device_extensions.size());
@@ -59724,6 +59849,7 @@ int main(int argc, char **argv) {
     vulkan.CheckBdaPageTableUploads();
     vulkan.CheckBdaSyncUploads();
     vulkan.CheckBdaBufferEviction();
+    vulkan.CheckBdaFirstRead();
     vulkan.CheckFaultBufferScan();
     vulkan.CheckFaultRecordsOverflow();
     return 0;
@@ -60001,6 +60127,7 @@ int main(int argc, char **argv) {
   vulkan.CheckBdaPageTableUploads();
   vulkan.CheckBdaSyncUploads();
   vulkan.CheckBdaBufferEviction();
+  vulkan.CheckBdaFirstRead();
   vulkan.CheckBvhMirror();
   vulkan.CheckRayQueryTraversal();
   vulkan.CheckFaultBufferScan();

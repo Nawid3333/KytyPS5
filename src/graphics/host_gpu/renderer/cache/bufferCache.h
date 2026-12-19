@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
+#include "graphics/host_gpu/renderer/cache/guestMemoryImport.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
@@ -95,6 +96,7 @@ public:
 	[[nodiscard]] bool HasUnreportedPages() const { return m_fault_manager.HasUnreportedPages(); }
 	// Uploads the CPU-dirty bytes of the queued ranges `mapped` covers behind one barrier pair.
 	void SynchronizeBda(const RangeSet& mapped);
+	void UnmapMemory(uint64_t vaddr, uint64_t size);
 	// Queue after the range's state change becomes visible, or a drain could consume it first.
 	void               QueueBdaSync(uint64_t vaddr, uint64_t size);
 	void               RunGarbageCollector();
@@ -142,6 +144,8 @@ private:
 	template <bool insert>
 	void ChangeRegister(BufferId id);
 	void               WriteBdaEntries(const Buffer& buffer, vk::DeviceAddress accessed_bit);
+	void               WriteBdaEntries(uint64_t vaddr, std::span<const vk::DeviceAddress> entries);
+	void               WriteGuestEntries(uint64_t begin, uint64_t end, bool mapped);
 	void DeleteBuffer(BufferId id);
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                                     bool is_written, bool is_texel_buffer);
@@ -169,6 +173,8 @@ private:
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;
 	bool                                              m_bda_used = false;
+	GuestMemoryImport                                 m_guest_memory;
+	RangeSet                                          m_guest_entries;
 	StreamBuffer                                      m_staging_buffer;
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;
