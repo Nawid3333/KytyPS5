@@ -177,6 +177,20 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .ray_query              = graphics.ray_query_enabled};
 }
 
+// Test builds arrive in a new folder each time, so they share one cache folder per user.
+static std::filesystem::path CacheFolder() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (const auto* root = _wgetenv(L"LOCALAPPDATA"); root != nullptr && *root != 0) {
+		return std::filesystem::path(root) / "KytyPS5-test-builds" / "_PipelineCache";
+	}
+#else
+	if (const auto* home = std::getenv("HOME"); home != nullptr && *home != 0) {
+		return std::filesystem::path(home) / ".cache" / "KytyPS5-test-builds" / "_PipelineCache";
+	}
+#endif
+	return "_PipelineCache";
+}
+
 std::filesystem::path ShaderStorePath() {
 	if (KYTY_BUILD != KYTY_BUILD_RELEASE || !Config::ShaderCacheEnabled() ||
 	    Config::GraphicsDebugDumpEnabled()) {
@@ -186,7 +200,7 @@ std::filesystem::path ShaderStorePath() {
 	if (title_id.empty()) {
 		return {};
 	}
-	return std::filesystem::path("_PipelineCache") / (title_id + ".shaders");
+	return CacheFolder() / (title_id + ".shaders");
 }
 
 bool GraphicsPipelineKey::operator==(const GraphicsPipelineKey& other) const {
@@ -431,7 +445,7 @@ void PipelineCache::InitializeDriverCache() {
 		PipelineCacheLog("Vulkan pipeline cache: disabled (non-Release build)");
 		return;
 	}
-	m_driver_cache_path     = std::filesystem::path("_PipelineCache") / (title_id + ".bin");
+	m_driver_cache_path     = CacheFolder() / (title_id + ".bin");
 	const auto path         = Common::PathToString(m_driver_cache_path);
 	const bool cache_exists = Common::File::IsFileExisting(m_driver_cache_path);
 	if (cache_exists) {
