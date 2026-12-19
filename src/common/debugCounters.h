@@ -59,6 +59,7 @@ enum class Peak { ShaderCompileNs, PipelineCreateNs, Count };
 
 namespace Detail {
 inline std::atomic<bool>     g_enabled {false};
+inline std::atomic<bool>     g_overlay_shown {false};
 inline std::atomic<uint64_t> g_counters[static_cast<int>(Counter::Count)] {};
 inline std::atomic<uint64_t> g_peaks[static_cast<int>(Peak::Count)] {};
 } // namespace Detail
@@ -69,6 +70,14 @@ inline std::atomic<uint64_t> g_peaks[static_cast<int>(Peak::Count)] {};
 
 inline void SetEnabled(bool enabled) noexcept {
 	Detail::g_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline bool OverlayShown() noexcept {
+	return Detail::g_overlay_shown.load(std::memory_order_relaxed);
+}
+
+inline void ShowOverlay(bool shown) noexcept {
+	Detail::g_overlay_shown.store(shown, std::memory_order_relaxed);
 }
 
 inline void Add(Counter counter, uint64_t value = 1) noexcept {
