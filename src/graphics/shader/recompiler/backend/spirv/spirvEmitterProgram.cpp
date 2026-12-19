@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
 #include "common/assert.h"
+#include "common/fidelityCensus.h"
 
 #include <algorithm>
 #include <bit>
@@ -792,6 +793,9 @@ void EmitProgram(EmitterState& state) {
 	EmitMemoryBindings(state);
 	if (program.info.uses_lds && ShaderWorkgroupInput(program.stage, state.input_info) != nullptr) {
 		state.shared_order_fences = FindSharedOrderFences(program);
+		if (!state.shared_order_fences.empty()) {
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::LdsOrderFence);
+		}
 	}
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);

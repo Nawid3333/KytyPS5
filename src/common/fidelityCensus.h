@@ -32,6 +32,7 @@ enum class Path : uint8_t {
 	LateZStorage,
 	MeshRestartIgnored,
 	StructOffsetPastStride,
+	LdsOrderFence, // shared memory accesses of one wave fenced to keep their order
 	Count
 };
 
