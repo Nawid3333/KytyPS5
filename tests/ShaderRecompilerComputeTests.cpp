@@ -60273,6 +60273,8 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-hot-publish-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBufferCacheReadHotPublish();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-detached-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBufferCacheDetachedDownload();
