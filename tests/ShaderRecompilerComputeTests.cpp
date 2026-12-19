@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -6896,6 +6897,41 @@ public:
                 direct_offset, allocation_size) == 0,
             "dirty-GC direct-memory allocation release failed");
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  void ShowSpeedLog() {
+    constexpr const char *name = "SpeedLog";
+    constexpr uintptr_t base = 0x0000000208400000ull;
+    constexpr uint64_t size = 0x100000;
+    constexpr uint64_t alignment = 0x10000;
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), size,
+                alignment, 0, &direct_offset) == 0,
+            "direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, size, 0x3, 0x10, direct_offset, alignment) == 0,
+            "fixed direct-memory mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    Libs::Graphics::ImageInfo info{};
+    info.data = {base, size};
+    info.extent = vk::Extent3D{512, 512, 1};
+    info.resources.layers = 1;
+    info.resources.levels = 1;
+    Common::DebugCounters::SetEnabled(true);
+    Libs::Graphics::SpeedLog::Flip();
+    for (uint32_t frame = 0; frame < 101; ++frame) {
+      memory[3 * 0x10000 + frame]++;
+      Libs::Graphics::SpeedLog::TextureUpload(
+          info, {.image = 1, .cpu_written = true, .gpu_written = false});
+      Common::DebugCounters::Add(
+          Common::DebugCounters::Counter::FlipsRequested);
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      Libs::Graphics::SpeedLog::Flip();
+    }
   }
 
   void CheckBufferCacheDetachedDownload() {
@@ -60273,6 +60309,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-hot-publish-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBufferCacheReadHotPublish();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--speed-log-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.ShowSpeedLog();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-detached-only") == 0) {
