@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cinttypes>
+#include <cstring>
 #include <fmt/format.h>
 #include <string>
 #include <vector>
@@ -22,6 +23,8 @@ namespace {
 
 constexpr uint32_t RingSize       = 1u << 16u;
 constexpr uint32_t ContextEntries = 24;
+constexpr uint32_t SavedCommands  = 6;
+constexpr uint64_t SavedBytes     = 1024ull * 1024;
 constexpr uint64_t UnknownTick    = UINT64_MAX;
 
 struct Entry {
@@ -31,6 +34,7 @@ struct Entry {
 	uint64_t              hash1 = 0;
 	uint64_t              tick  = 0;
 	const char*           site  = nullptr;
+	Inputs                inputs {};
 };
 
 GraphicContext*             g_graphics = nullptr;
@@ -187,6 +191,55 @@ void ReportNvCheckpoints() {
 	}
 }
 
+void SaveBytes(const std::string& name, uint64_t address, uint64_t size) {
+	std::vector<uint8_t> bytes(std::min(size, SavedBytes));
+	if (bytes.empty() || !LibKernel::Memory::TryReadBacking(address, bytes.data(), bytes.size())) {
+		Write(fmt::format("[DEVLOST]     0x{:012x}: {} bytes are not readable\n", address, size));
+		return;
+	}
+	const auto path = Config::GetShaderLogFolder() / "device_lost" / name;
+	Common::File::CreateDirectories(path.parent_path());
+	Common::File file(path);
+	if (file.IsInvalid()) {
+		Write(fmt::format("[DEVLOST]     can't create {}\n", Common::PathToString(path)));
+		return;
+	}
+	file.Write(bytes.data(), static_cast<uint32_t>(bytes.size()));
+	std::array<uint32_t, 8> words {};
+	std::memcpy(words.data(), bytes.data(), std::min(bytes.size(), sizeof(words)));
+	std::string text;
+	for (const auto word: words) {
+		text += fmt::format(" {:08x}", word);
+	}
+	Write(fmt::format("[DEVLOST]     {} bytes saved to {}, first words{}\n", bytes.size(), name,
+	                  text));
+}
+
+void SaveInputs(const Entry& entry, uint32_t id) {
+	const auto& inputs = entry.inputs;
+	Write(fmt::format("[DEVLOST]   inputs of #{}: groups={}x{}x{} arguments=0x{:012x} buffers={}\n",
+	                  id, inputs.groups[0], inputs.groups[1], inputs.groups[2], inputs.arguments,
+	                  inputs.buffers));
+	std::string user;
+	for (uint32_t i = 0; i < inputs.user_words; i++) {
+		user += fmt::format(" {:08x}", inputs.user_data[i]);
+	}
+	Write(fmt::format("[DEVLOST]     user data:{}\n", user));
+	if (inputs.arguments != 0) {
+		SaveBytes(fmt::format("{}_arguments.bin", id), inputs.arguments, 3 * sizeof(uint32_t));
+	}
+	for (uint32_t i = 0; i < std::min(inputs.buffers, Inputs::MaxBuffers); i++) {
+		const auto& buffer = inputs.buffer[i];
+		Write(fmt::format("[DEVLOST]     buffer[{}] 0x{:012x} stride={} records={} {}{}\n", i,
+		                  buffer.address, buffer.stride, buffer.records,
+		                  buffer.written ? "read-write" : "read-only",
+		                  buffer.gpu_data ? ", newer data on the GPU" : ""));
+		if (buffer.address != 0 && buffer.size != 0) {
+			SaveBytes(fmt::format("{}_buffer{}.bin", id, i), buffer.address, buffer.size);
+		}
+	}
+}
+
 void SaveShader(uint64_t hash) {
 	if (hash == 0) {
 		return;
@@ -200,7 +253,7 @@ void SaveShader(uint64_t hash) {
 		const auto&           range = ranges[i];
 		std::vector<uint32_t> words(range.size_bytes / sizeof(uint32_t));
 		if (words.empty() ||
-		    !LibKernel::Memory::TryReadBufferBacking(range.addr, words.data(), range.size_bytes)) {
+		    !LibKernel::Memory::TryReadBacking(range.addr, words.data(), range.size_bytes)) {
 			Write(
 			    fmt::format("[DEVLOST] shader 0x{:016x}: guest code at 0x{:016x} is not readable\n",
 			                hash, range.addr));
@@ -258,6 +311,9 @@ static uint32_t Record(vk::CommandBuffer buffer, Kind kind, uint64_t hash0, uint
 	e.hash1 = hash1;
 	e.tick  = tick;
 	e.site  = site;
+	if (e.inputs.buffers != 0 || e.inputs.user_words != 0) {
+		e.inputs = {};
+	}
 	e.id.store(id, std::memory_order_release);
 	if (g_graphics->nv_checkpoints_enabled) {
 		buffer.setCheckpointNV(reinterpret_cast<const void*>(static_cast<uintptr_t>(id) << 1u));
@@ -271,6 +327,16 @@ static uint32_t Record(vk::CommandBuffer buffer, Kind kind, uint64_t hash0, uint
 
 uint32_t Begin(vk::CommandBuffer buffer, Kind kind, uint64_t hash0, uint64_t hash1, uint64_t tick) {
 	return Record(buffer, kind, hash0, hash1, tick, nullptr);
+}
+
+bool Enabled() {
+	return g_enabled;
+}
+
+void NoteInputs(uint32_t id, const Inputs& inputs) {
+	if (g_enabled && id != 0) {
+		g_ring[id % RingSize].inputs = inputs;
+	}
 }
 
 uint32_t BeginInternal(vk::CommandBuffer buffer, const char* site) {
@@ -304,8 +370,13 @@ void Report(const char* where, vk::Result result, uint64_t known_gpu_tick) {
 	}
 	const auto last = g_next_id.load(std::memory_order_relaxed);
 	Write(fmt::format("[DEVLOST] recorded commands={}\n", last));
+	if (result != vk::Result::eErrorDeviceLost) {
+		Write(fmt::format("[DEVLOST] device state: vkDeviceWaitIdle returned {}\n",
+		                  vk::to_string(g_graphics->device.waitIdle())));
+	}
 	ReportFault();
-	uint32_t focus = 0;
+	uint32_t focus   = 0;
+	uint32_t running = 0;
 	if (g_graphics->nv_checkpoints_enabled) {
 		ReportNvCheckpoints();
 	}
@@ -315,7 +386,8 @@ void Report(const char* where, vk::Result result, uint64_t known_gpu_tick) {
 		Write(fmt::format("[DEVLOST] AMD markers: last started {} | last finished {}\n",
 		                  Describe(started), Describe(finished)));
 		if (finished < last) {
-			focus = finished + 1;
+			focus   = finished + 1;
+			running = std::max(started, focus);
 		} else {
 			Write("[DEVLOST] AMD markers: every recorded command finished\n");
 		}
@@ -328,10 +400,17 @@ void Report(const char* where, vk::Result result, uint64_t known_gpu_tick) {
 		Write(fmt::format("[DEVLOST]   {}{}\n", Describe(id),
 		                  id == focus ? "   <== first unfinished" : ""));
 	}
-	if (const auto* e = Find(focus); e != nullptr && e->kind != Kind::Internal) {
+	for (uint32_t id = focus; id != 0 && id <= std::min(running, focus + SavedCommands - 1); id++) {
+		const auto* e = Find(id);
+		if (e == nullptr || e->kind == Kind::Internal) {
+			continue;
+		}
+		Write(fmt::format("[DEVLOST] unfinished {}\n", Describe(id)));
 		SaveShader(e->hash0);
 		if (e->kind == Kind::Draw || e->kind == Kind::DrawIndirect || e->kind == Kind::Mesh) {
 			SaveShader(e->hash1);
+		} else {
+			SaveInputs(*e, id);
 		}
 	}
 	Write("[DEVLOST] ===== end =====\n");

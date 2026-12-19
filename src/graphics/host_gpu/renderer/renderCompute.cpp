@@ -52,6 +52,34 @@ static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::Descriptor
 	return true;
 }
 
+template <typename Program>
+static void NoteLossInputs(RenderContext& context, uint32_t id, const Program& program,
+                           const ShaderRecompiler::IR::ResourceSnapshot& resources,
+                           std::array<uint32_t, 3> groups, uint64_t arguments) {
+	if (!DeviceLossDiag::Enabled()) {
+		return;
+	}
+	DeviceLossDiag::Inputs inputs {};
+	inputs.groups     = groups;
+	inputs.arguments  = arguments;
+	inputs.buffers    = static_cast<uint32_t>(resources.buffers.size());
+	inputs.user_words = static_cast<uint32_t>(
+	    std::min<size_t>(resources.user_data.size(), DeviceLossDiag::Inputs::MaxUserData));
+	std::copy_n(resources.user_data.begin(), inputs.user_words, inputs.user_data.begin());
+	for (uint32_t i = 0; i < std::min(inputs.buffers, DeviceLossDiag::Inputs::MaxBuffers); i++) {
+		const auto     r    = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+		const uint64_t size = r.GetSize();
+		inputs.buffer[i]    = {r.Base48(),
+		                       size,
+		                       r.Stride(),
+		                       r.NumRecords(),
+		                       program.info.buffers[i].written,
+		                       size != 0 && r.Base48() != 0 &&
+		                           context.GetBufferCache().HasGpuDirtyBytes(r.Base48(), size)};
+	}
+	DeviceLossDiag::NoteInputs(id, inputs);
+}
+
 bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
                                                 const CommandBuffer&          buffer) {
 	const auto& program   = input.stage.module->info;
@@ -475,6 +503,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto diag_id = DeviceLossDiag::Begin(
 	    vk_buffer, DeviceLossDiag::Kind::Dispatch, program.shader_hash,
 	    sh_ctx.GetCs().cs_regs.data_addr, m_context.GetCommandScheduler().CurrentTick());
+	NoteLossInputs(m_context, diag_id, program, resources,
+	               {thread_group_x, thread_group_y, thread_group_z}, 0);
 	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 		// A single guest wave per group can run in launch order without a device-wide
@@ -553,6 +583,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	const auto diag_id = DeviceLossDiag::Begin(vk_buffer, DeviceLossDiag::Kind::DispatchIndirect,
 	                                           program.shader_hash, cs_regs.cs_regs.data_addr,
 	                                           m_context.GetCommandScheduler().CurrentTick());
+	NoteLossInputs(m_context, diag_id, program, *input_info.stage.resources, {}, args_addr);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	DeviceLossDiag::End(vk_buffer, diag_id);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
