@@ -1115,7 +1115,11 @@ void TextureCache::InitializeImage(ImageId id) {
 	if (upload) {
 			if (image.IsGpuModified()) {
 				OwnershipCensus::Record(OwnershipCensus::Case::EUpload, image.info);
+				if (image.census_gpu_write && !image.IsBufferModified()) {
+					OwnershipCensus::Record(OwnershipCensus::g_use, image.info, image.census_cpu_offset);
+				}
 			}
+			image.census_gpu_write = false;
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
@@ -1592,7 +1596,9 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	const bool first_write =
 	    m_readback_storage_images && (!image.IsGpuModified() || image.IsDefinitelyCpuDirty()) &&
 	    !m_buffer_cache.HasOnlyGpuDirtyBytes(image.info.data.address, image.info.data.size);
+	OwnershipCensus::g_use = desc.type == BindingType::Storage ? OwnershipCensus::Case::EStorage : OwnershipCensus::Case::ERead;
 	RefreshImage(id);
+	OwnershipCensus::g_use = OwnershipCensus::Case::ERead;
 	if (image.info.HasSeparateStencil() && desc.info.data.address >= image.info.stencil.address &&
 	    desc.info.data.End() <= image.info.stencil.End()) {
 		if (const auto stencil_id = FindStencilPlane(image, image.info.stencil)) {
@@ -1621,7 +1627,9 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	}
 	TouchImage(image);
 	image.usage.render_target = true;
+	OwnershipCensus::g_use = OwnershipCensus::Case::ETarget;
 	RefreshImage(id);
+	OwnershipCensus::g_use = OwnershipCensus::Case::ERead;
 	CommitGpuWrite(image);
 	TrackImageDownload(id, image);
 	return image.FindView(desc.view_info);
@@ -1660,7 +1668,9 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		}
 		metadata->second.owner = id;
 	}
+	OwnershipCensus::g_use = OwnershipCensus::Case::ETarget;
 	RefreshImage(id);
+	OwnershipCensus::g_use = OwnershipCensus::Case::ERead;
 	CommitGpuWrite(image);
 	if (image.info.HasSeparateStencil()) {
 		if (desc.info.HasSeparateStencil()) {
@@ -2159,6 +2169,7 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 		if (owner.Overlaps(address, size)) {
 			if (owner.IsGpuModified()) {
 				OwnershipCensus::Record(OwnershipCensus::Case::E, owner.info);
+				owner.census_cpu_offset = address - owner.info.data.address;
 			}
 			owner.MarkCpuDirty();
 			UntrackImage(id);

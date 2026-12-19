@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/deviceLossDiag.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 
 #include "common/assert.h"
@@ -118,7 +119,7 @@ void FaultManager::ProcessFaultBuffer() {
 	                             m_fault_process_pipeline_layout, 0, writes);
 	const auto num_threads    = BufferCache::CACHING_NUMPAGES / 128; // Four words per invocation.
 	const auto num_workgroups = (num_threads + 63) / 64;
-	command.dispatch(static_cast<uint32_t>(num_workgroups), 1, 1);
+	{ const auto diag_id = DeviceLossDiag::BeginInternal(command, "faultManager.cpp:117 BDA fault scan"); command.dispatch(static_cast<uint32_t>(num_workgroups), 1, 1); DeviceLossDiag::End(command, diag_id); }
 	dependency.bufferMemoryBarrierCount = static_cast<uint32_t>(post_barriers.size());
 	dependency.pBufferMemoryBarriers    = post_barriers.data();
 	command.pipelineBarrier2(dependency);

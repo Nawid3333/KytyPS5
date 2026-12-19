@@ -1,0 +1,183 @@
+#include "libs/hangReport.h"
+
+#include "common/logging/log.h"
+#include "common/threads.h"
+#include "kernel/pthread.h"
+
+#include <chrono>
+#include <fmt/format.h>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace Libs::HangReport {
+
+namespace {
+
+constexpr int64_t STALL_SECONDS  = 5;
+constexpr int64_t RECENT_SECONDS = 30;
+
+std::atomic_bool g_started {false};
+
+struct Seen {
+	uint64_t calls       = 0;
+	int64_t  last_active = 0;
+};
+
+void Report(const std::vector<CallSlot*>& slots, const std::vector<Seen>& seen, int64_t tick,
+            int64_t stall_start, uint64_t flips) {
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[HANG] no flip for {} s after {} flips; threads that called the HLE in the {} s "
+	    "before:\n",
+	    tick - stall_start, flips, RECENT_SECONDS));
+	for (size_t index = 0; index < slots.size(); index++) {
+		if (seen[index].last_active < stall_start - RECENT_SECONDS) {
+			continue;
+		}
+		const auto* slot     = slots[index];
+		const auto* library  = slot->library.load(std::memory_order_relaxed);
+		const auto* function = slot->function.load(std::memory_order_relaxed);
+		const auto  state    = seen[index].last_active <= stall_start
+		                           ? fmt::format("no HLE call for {} s", tick - seen[index].last_active)
+		                           : std::string("still calling");
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[HANG] thread={} name={} last={}::{} {}\n", slot->thread_id,
+		    slot->name[0] != '\0' ? slot->name : "-", library != nullptr ? library : "-",
+		    function != nullptr ? function : "-", state));
+	}
+}
+
+const char* GpuWaitName(GpuWaitKind kind) {
+	switch (kind) {
+		case GpuWaitKind::RegMem: return "wait_reg_mem";
+		case GpuWaitKind::Semaphore: return "mem_semaphore";
+		case GpuWaitKind::Predicate: return "occlusion_predicate";
+		case GpuWaitKind::Rewind: return "rewind";
+		default: return "none";
+	}
+}
+
+const char* GpuWriteName(GpuWriteKind kind) {
+	switch (kind) {
+		case GpuWriteKind::WriteData: return "write_data";
+		case GpuWriteKind::ReleaseMem: return "release_mem";
+		case GpuWriteKind::ReleaseMemDropped: return "release_mem DROPPED";
+		default: return "none";
+	}
+}
+
+void ReportWrites(uint64_t address) {
+	const auto total   = g_gpu_write_count.load(std::memory_order_acquire);
+	const auto scanned = total < GPU_WRITE_RING ? total : GPU_WRITE_RING;
+	uint64_t   matches = 0;
+	uint64_t   dropped = 0;
+	for (uint64_t back = 1; back <= scanned; back++) {
+		const auto& write = g_gpu_writes[(total - back) % GPU_WRITE_RING];
+		const auto  to    = write.address.load(std::memory_order_relaxed);
+		if (to + 8 <= address || to >= address + 8) {
+			continue;
+		}
+		const auto kind = write.kind.load(std::memory_order_relaxed);
+		dropped += kind == GpuWriteKind::ReleaseMemDropped ? 1 : 0;
+		if (matches++ == 0) {
+			Log::WriteToConsoleAndLog(
+			    fmt::format("[HANG] gpu label 0x{:016x}: latest write {} of the last {} label "
+			                "writes: {} queue=0x{:02x} "
+			                "addr=0x{:016x} data=0x{:x} int_sel={}\n",
+			                address, back, scanned, GpuWriteName(kind),
+			                write.queue.load(std::memory_order_relaxed), to,
+			                write.value.load(std::memory_order_relaxed),
+			                write.interrupt_selector.load(std::memory_order_relaxed)));
+		}
+	}
+	Log::WriteToConsoleAndLog(fmt::format("[HANG] gpu label 0x{:016x}: {} of the last {} label "
+	                                      "writes ({} in all) touch it, {} dropped\n",
+	                                      address, matches, scanned, total, dropped));
+}
+
+void ReportGpu(const uint64_t* checks_at_flip) {
+	bool any = false;
+	for (size_t queue = 0; queue < GPU_WAIT_QUEUES; queue++) {
+		const auto& wait   = g_gpu_waits[queue];
+		const auto  checks = wait.checks.load(std::memory_order_relaxed);
+		if (checks == checks_at_flip[queue]) {
+			continue;
+		}
+		any = true;
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[HANG] gpu queue=0x{:02x} waits on {} addr=0x{:016x} value=0x{:x} ref=0x{:x} "
+		    "mask=0x{:x} func={} ({} checks since the last flip)\n",
+		    queue, GpuWaitName(wait.kind.load(std::memory_order_relaxed)),
+		    wait.address.load(std::memory_order_relaxed),
+		    wait.value.load(std::memory_order_relaxed),
+		    wait.reference.load(std::memory_order_relaxed),
+		    wait.mask.load(std::memory_order_relaxed),
+		    wait.function.load(std::memory_order_relaxed), checks - checks_at_flip[queue]));
+		ReportWrites(wait.address.load(std::memory_order_relaxed));
+	}
+	if (!any) {
+		Log::WriteToConsoleAndLog("[HANG] gpu: no queue retried a wait since the last flip\n");
+	}
+}
+
+void Watch() {
+	std::vector<Seen> seen;
+	uint64_t          checks_at_flip[GPU_WAIT_QUEUES] = {};
+	uint64_t          last_flips                      = 0;
+	int64_t           stall_start                     = 0;
+	bool              reported                        = false;
+	for (int64_t tick = 1;; tick++) {
+		std::this_thread::sleep_for(std::chrono::seconds(1));
+		std::vector<CallSlot*> slots;
+		{
+			std::lock_guard lock(g_mutex);
+			slots = g_slots;
+		}
+		seen.resize(slots.size());
+		for (size_t index = 0; index < slots.size(); index++) {
+			const auto calls = slots[index]->calls.load(std::memory_order_relaxed);
+			if (calls != seen[index].calls) {
+				seen[index].calls       = calls;
+				seen[index].last_active = tick;
+			}
+		}
+		const auto flips = g_flips.load(std::memory_order_relaxed);
+		if (flips != last_flips) {
+			if (reported) {
+				Log::WriteToConsoleAndLog(
+				    fmt::format("[HANG] flips resumed after {} s\n", tick - stall_start));
+			}
+			last_flips  = flips;
+			stall_start = tick;
+			reported    = false;
+			for (size_t queue = 0; queue < GPU_WAIT_QUEUES; queue++) {
+				checks_at_flip[queue] = g_gpu_waits[queue].checks.load(std::memory_order_relaxed);
+			}
+			continue;
+		}
+		if (!reported && flips != 0 && tick - stall_start >= STALL_SECONDS) {
+			Report(slots, seen, tick, stall_start, flips);
+			ReportGpu(checks_at_flip);
+			reported = true;
+		}
+	}
+}
+
+void IdentifyThread(CallSlot* slot) {
+	slot->thread_id = Common::Thread::GetThreadIdUnique();
+	if (auto self = LibKernel::PthreadSelfOrNull(); self != nullptr) {
+		LibKernel::PthreadGetname(self, slot->name);
+	}
+}
+
+} // namespace
+
+void Start() {
+	if (!g_started.exchange(true)) {
+		g_identify.store(IdentifyThread, std::memory_order_release);
+		std::thread(Watch).detach();
+	}
+}
+
+} // namespace Libs::HangReport
