@@ -6,10 +6,13 @@
 #include "graphics/host_gpu/renderer/dynamicState.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/slowSubmits.h"
 
 #include <condition_variable>
 #include <mutex>
+
 #include <queue>
+
 #include <thread>
 #include <vector>
 
@@ -89,6 +92,7 @@ private:
 	RenderContext&               m_context;
 	GraphicContext&              m_graphics;
 	CommandPool                  m_command_pool;
+	SlowSubmits                  m_slow_submits {m_graphics, m_master};
 	CommandBuffer                m_command;
 	DynamicState                 m_dynamic_state;
 	std::queue<PendingOperation> m_pending_operations;

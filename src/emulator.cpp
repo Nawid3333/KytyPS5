@@ -24,6 +24,7 @@
 #include "libs/hangReport.h"
 #include "libs/libs.h"
 #include "libs/network.h"
+#include "libs/slowReport.h"
 #include "loader/additionalContent.h"
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
@@ -180,6 +181,7 @@ void Run(const RunOptions& options) {
 	ok = at_quick_exit(Common::FidelityCensus::Summary);
 	EXIT_NOT_IMPLEMENTED(ok != 0);
 	Libs::HangReport::Start();
+	Libs::SlowReport::Start();
 
 	// /hostapp mounts the same folder writable.
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0", true);

@@ -297,6 +297,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
 	m_command.m_buffer = m_command_pool.Commit();
 	m_command.Begin();
+	m_slow_submits.Begin(m_command.Handle(), m_master.CurrentTick());
 	m_dynamic_state.Invalidate();
 	return m_command;
 }
@@ -304,6 +305,8 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
 
+	m_command.EndRendering();
+	m_slow_submits.End(m_command.Handle());
 	m_command.End();
 	const auto buffer   = m_command.m_buffer;
 	auto&      graphics = m_graphics;
@@ -341,6 +344,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 
+	m_slow_submits.Submitted(tick);
 	m_command.m_buffer = nullptr;
 	return tick;
 }

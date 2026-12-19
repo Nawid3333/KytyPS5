@@ -32,6 +32,7 @@ struct CallSlot {
 	std::atomic<const char*> function {nullptr};
 	std::atomic<uint64_t>    calls {0};
 	int                      thread_id = 0;
+	uint32_t                 os_thread = 0;
 	char                     name[32]  = {};
 	Call                     last[LAST_CALLS] {};
 };

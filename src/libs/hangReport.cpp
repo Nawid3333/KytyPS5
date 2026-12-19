@@ -12,6 +12,10 @@
 #include <thread>
 #include <vector>
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#include <windows.h> // IWYU pragma: keep
+#endif
+
 namespace Libs::HangReport {
 
 namespace {
@@ -345,6 +349,9 @@ void Watch() {
 
 void IdentifyThread(CallSlot* slot) {
 	slot->thread_id = Common::Thread::GetThreadIdUnique();
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	slot->os_thread = GetCurrentThreadId();
+#endif
 	if (auto self = LibKernel::PthreadSelfOrNull(); self != nullptr) {
 		LibKernel::PthreadGetname(self, slot->name);
 	}
