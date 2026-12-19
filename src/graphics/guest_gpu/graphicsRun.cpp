@@ -19,6 +19,7 @@
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
+#include "libs/hangReport.h"
 
 #include <algorithm>
 #include <array>
@@ -237,6 +238,8 @@ void CommandProcessor::BufferWait() {
 
 void CommandProcessor::WaitForRewind(bool valid) {
 	if (!valid) {
+		Libs::HangReport::NoteGpuWait(m_interrupt_event_id, Libs::HangReport::GpuWaitKind::Rewind, 0,
+		                              0, 0, 0, 0);
 		SuspendPm4();
 	}
 }
@@ -264,6 +267,9 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	}
 
 	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+		Libs::HangReport::NoteGpuWait(m_interrupt_event_id, Libs::HangReport::GpuWaitKind::RegMem,
+		                              reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(*addr),
+		                              static_cast<uint64_t>(ref), static_cast<uint64_t>(mask), func);
 		SuspendPm4();
 	}
 }
@@ -277,6 +283,8 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	if (signal) {
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
+		Libs::HangReport::NoteGpuWait(m_interrupt_event_id, Libs::HangReport::GpuWaitKind::Semaphore,
+		                              reinterpret_cast<uint64_t>(counter), 0, 1, ~0ull, 5);
 		SuspendPm4();
 	} else {
 		(*counter)--;
@@ -305,6 +313,8 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	Libs::HangReport::NoteGpuWrite(m_interrupt_event_id, Libs::HangReport::GpuWriteKind::WriteData,
+	                               dst, dw_num != 0 ? src[0] : 0, 0);
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
@@ -712,6 +722,10 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 				const auto end   = results[db * 2u + 1u];
 				if ((begin & end & ready_bit) == 0) {
 					if (wait_op == 0) {
+						Libs::HangReport::NoteGpuWait(
+						    m_interrupt_event_id, Libs::HangReport::GpuWaitKind::Predicate,
+						    reinterpret_cast<uint64_t>(&results[db * 2u]), begin & end, ready_bit,
+						    ready_bit, 0);
 						SuspendPm4();
 					} else {
 						m_predicate_skip = false;
@@ -934,8 +948,16 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	EXIT_NOT_IMPLEMENTED(interrupt_selector > 4);
 	const bool interrupt = (interrupt_selector != 0 && interrupt_selector != 3);
 	// kSendIntCtx has no label, and kOnly writes none on graphics queues.
-	if (address == nullptr || interrupt_selector == 4 ||
-	    (interrupt_selector == 1 && !IsAsyncComputeQueue())) {
+	const bool label_dropped = interrupt_selector == 4 ||
+	                           (interrupt_selector == 1 && !IsAsyncComputeQueue());
+	if (address != nullptr && data_sel != 0) {
+		Libs::HangReport::NoteGpuWrite(
+		    m_interrupt_event_id,
+		    label_dropped ? Libs::HangReport::GpuWriteKind::ReleaseMemDropped
+		                  : Libs::HangReport::GpuWriteKind::ReleaseMem,
+		    reinterpret_cast<uint64_t>(address), data, interrupt_selector);
+	}
+	if (address == nullptr || label_dropped) {
 		data_sel = 0;
 	}
 	// A GL2 writeback makes GPU writes CPU-visible even without a signal.

@@ -1,9 +1,12 @@
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
 
 #include "common/assert.h"
+#include "common/fidelityCensus.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+
+#include <cmath>
 
 namespace Libs::Graphics {
 
@@ -104,6 +107,7 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 			                        : vk::BorderColor::eFloatOpaqueWhite;
 			break;
 		case Prospero::SamplerBorderColor::kFromTable:
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::BorderTableBlack);
 			LOGF(
 			    "temporary: approximating table border color as transparent black, index = %" PRIu16
 			    "\n",
@@ -122,10 +126,12 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	sampler_info.addressModeV = to_vk_address_mode(r.ClampY());
 	sampler_info.addressModeW = to_vk_address_mode(r.ClampZ());
     const auto max_lod_bias = m_graphics.GetPhysicalDeviceProperties().limits.maxSamplerLodBias;
-    sampler_info.mipLodBias = std::clamp(
-        static_cast<float>(static_cast<int16_t>((r.LodBias() ^ 0x2000u) - 0x2000u)) / 256.0f,
-        -max_lod_bias, max_lod_bias
-    );
+	const float guest_lod_bias =
+	    static_cast<float>(static_cast<int16_t>((r.LodBias() ^ 0x2000u) - 0x2000u)) / 256.0f;
+	if (std::abs(guest_lod_bias) > max_lod_bias) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::LodBiasClamped);
+	}
+	sampler_info.mipLodBias              = std::clamp(guest_lod_bias, -max_lod_bias, max_lod_bias);
 	sampler_info.anisotropyEnable        = (aniso ? VK_TRUE : VK_FALSE);
 	sampler_info.maxAnisotropy           = aniso_ratio;
 	sampler_info.compareEnable           = (r.DepthCompareFunc() != 0 ? VK_TRUE : VK_FALSE);
@@ -153,6 +159,8 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	if (m_graphics.sampler_filter_minmax_enabled && !sampler_info.compareEnable &&
 	    r.FilterMode() < 3) {
 		reduction.reductionMode = static_cast<vk::SamplerReductionMode>(r.FilterMode());
+	} else if (r.FilterMode() != 0) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::MinMaxDropped);
 	}
 	sampler_info.pNext = &reduction;
 
