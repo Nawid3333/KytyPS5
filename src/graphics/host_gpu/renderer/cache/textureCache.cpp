@@ -23,9 +23,13 @@
 #include <bit>
 #include <cinttypes>
 #include <cstring>
+#include <fmt/format.h>
 #include <limits>
+#include <map>
 #include <mutex>
+#include <ranges>
 #include <span>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
@@ -36,6 +40,8 @@ namespace Libs::Graphics {
 namespace {
 
 constexpr uint64_t NumFramesBeforeRemoval = 16;
+constexpr uint64_t MiB                    = 1024 * 1024;
+constexpr size_t   LoggedImageKinds       = 12;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 
@@ -220,6 +226,7 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	       m_slot_images[id].backing.image == nullptr) {
 		m_slot_images.erase(id);
 		if (!ReleaseIdleImages(info.data)) {
+			m_buffer_cache.LogMemoryUse();
 			EXIT("failed to create image: extent=%ux%ux%u format=%d layers=%u levels=%u\n",
 			     info.extent.width, info.extent.height, info.extent.depth,
 			     static_cast<int>(info.pixel_format), info.IsVolume() ? 1u : info.resources.layers,
@@ -284,7 +291,60 @@ bool TextureCache::ReleaseIdleImages(GuestRange requested) {
 	for (const auto id: released) {
 		m_slot_images[id].ReleaseBacking();
 	}
+	Log::WriteToConsoleAndLog(
+	    fmt::format("GPU memory is full: released {} idle textures, {} MiB, for {} KiB\n",
+	                released.size(), released_size / MiB, requested.size / 1024));
 	return true;
+}
+
+void TextureCache::LogMemoryUse() {
+	struct Use {
+		size_t   count = 0;
+		uint64_t bytes = 0;
+		void     Add(uint64_t size) {
+			count++;
+			bytes += size;
+		}
+	};
+	std::unique_lock lock {m_lock, std::defer_lock};
+	if (!m_lock.HeldByCurrentThread()) {
+		lock.lock();
+	}
+	std::map<std::string, Use> kinds;
+	Use                        all, recent, gpu_written, in_heaps;
+	m_slot_images.ForEach([&](ImageId, const Image& image) {
+		const auto size = image.AccountedSize();
+		if (size == 0) {
+			return;
+		}
+		const auto& info = image.info;
+		kinds[fmt::format("{}x{}x{} format={} layers={} levels={}", info.extent.width,
+		                  info.extent.height, info.extent.depth, vk::to_string(info.pixel_format),
+		                  info.resources.layers, info.resources.levels)]
+		    .Add(size);
+		all.Add(size);
+		if (image.tick_accessed_last + 1 >= m_gc_tick) {
+			recent.Add(size);
+		}
+		if (image.IsGpuModified()) {
+			gpu_written.Add(size);
+		}
+		if (image.heap_refs.load(std::memory_order_relaxed) != 0u) {
+			in_heaps.Add(size);
+		}
+	});
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "textures: {}, {} MiB (used last: {}, {} MiB; written by the GPU: {}, {} MiB; in texture "
+	    "heaps: {}, {} MiB)\n",
+	    all.count, all.bytes / MiB, recent.count, recent.bytes / MiB, gpu_written.count,
+	    gpu_written.bytes / MiB, in_heaps.count, in_heaps.bytes / MiB));
+	std::vector<std::pair<std::string, Use>> largest(kinds.begin(), kinds.end());
+	std::ranges::sort(largest, std::ranges::greater {},
+	                  [](const auto& kind) { return kind.second.bytes; });
+	for (const auto& [kind, use]: largest | std::views::take(LoggedImageKinds)) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("  {} MiB: {} of {}\n", use.bytes / MiB, use.count, kind));
+	}
 }
 
 void TextureCache::RegisterImage(ImageId id) {
