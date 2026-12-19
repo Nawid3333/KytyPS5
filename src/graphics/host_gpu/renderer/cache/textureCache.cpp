@@ -819,6 +819,7 @@ bool Publish(TextureCache& cache, Image& image) {
 void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id, bool keep_cached) {
 	auto& cached = cache.m_slot_images[cached_id];
 	auto* merged = merged_id ? &cache.m_slot_images[merged_id] : nullptr;
+	cache.MarkDirtyIfEdgesModified(cached);
 	// PS5 raw block images can span several packed BC mips. Transfer their complete
 	// guest bytes, including tail padding, before retiring the incompatible backing.
 	if (cached.SafeToDownload()) {
@@ -947,6 +948,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 		const bool other_extent =
 		    requested.extent != cached.info.extent && compatible_format &&
+		    requested.IsBlock() == cached.info.IsBlock() &&
 		    requested.resources == cached.info.resources &&
 		    (requested.IsVolume() || requested.data.size == cached.info.data.size);
 		const bool shared_image = heap || cached.heap_refs.load(std::memory_order_relaxed) != 0u ||
