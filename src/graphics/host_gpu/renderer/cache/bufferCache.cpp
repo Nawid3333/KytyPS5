@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <fmt/format.h>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -390,6 +391,16 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	DeleteBuffer(overlap_id);
 }
 
+void BufferCache::LogMemoryUse() {
+	uint64_t bytes = 0;
+	for (const auto& [address, id]: m_buffers) {
+		bytes += m_slot_buffers[id].Size();
+	}
+	Log::WriteToConsoleAndLog(
+	    fmt::format("game buffers: {}, {} MiB\n", m_buffers.size(), bytes / MiB));
+	m_texture_cache.LogMemoryUse();
+}
+
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
@@ -406,6 +417,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		}
 		m_slot_buffers.erase(id);
 		if (!m_texture_cache.ReleaseIdleImages(range)) {
+			LogMemoryUse();
 			EXIT("failed to create buffer: guest=0x%016" PRIx64 " size=0x%" PRIx64 "\n",
 			     range.address, range.size);
 		}

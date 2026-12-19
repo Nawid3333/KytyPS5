@@ -262,6 +262,7 @@ private:
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
 
+	void               LogMemoryUse();
 	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool evicted = false);
 	[[nodiscard]] bool IsStencilGpuModified(const Image& depth) const;
 	[[nodiscard]] bool ReserveDownloadScratch(const Image& image, AllocationFailure on_failure);
