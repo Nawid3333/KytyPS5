@@ -84,7 +84,7 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 			ImageInfo  image {};
 			const auto meta_size = cache.CensusMetaSize(descriptor.Base48(), image);
 			if (meta_size != 0 && descriptor.GetSize() > meta_size) {
-				OwnershipCensus::Record(OwnershipCensus::Case::H, image, program.info.shader_hash);
+				OwnershipCensus::Record(OwnershipCensus::Case::H, image, program.shader_hash);
 			}
 			if (cache.ClearMeta(descriptor.Base48())) {
 				return true;
