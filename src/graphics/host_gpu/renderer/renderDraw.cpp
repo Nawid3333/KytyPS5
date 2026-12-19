@@ -1335,6 +1335,14 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		index_source.size = Libs::LibKernel::Memory::ClampRangeSize(index_source.address,
 		                                                            INDEX_SIZE_IF_UNBOUNDED);
 		index_count = static_cast<uint32_t>(index_source.size / index_source.guest_element_size);
+		static std::atomic_uint32_t reports = 0;
+		if (reports.fetch_add(1, std::memory_order_relaxed) < 20) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[LAB-INDEX] indirect draw without an index buffer size: index base 0x{:016x}, "
+			    "INDEX_BUFFER_SIZE 0x{:08x}, {} bytes per index, {} records, bound {} bytes\n",
+			    index_source.address, args.index_count, index_source.guest_element_size,
+			    args.indirect.count, index_source.size));
+		}
 	}
 	state.primitive_restart_enable = ResolvePrimitiveRestart(buffer, index_source);
 
