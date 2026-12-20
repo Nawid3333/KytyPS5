@@ -82,6 +82,10 @@ public:
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
+	// The HTile range of a cached depth image that holds the address, or an empty range.
+	[[nodiscard]] GuestRange FindHtile(uint64_t address);
+	// A fill of HTile memory counts as a clear of every layer here, whatever its value and size.
+	void NoteHtileFill(uint64_t address, uint64_t size, uint32_t value);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
 	[[nodiscard]] bool ClearMeta(uint64_t address);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
@@ -100,7 +104,8 @@ private:
 		// PS5 DB_DEPTH_VIEW encodes 13-bit base and last array-slice indices.
 		std::bitset<8192> clear_mask;
 		// The depth image that last acquired this HTile range.
-		ImageId owner;
+		ImageId    owner;
+		GuestRange range;
 	};
 
 	struct OverlapResult {

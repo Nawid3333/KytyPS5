@@ -32,6 +32,12 @@ enum class Path : uint8_t {
 	LateZStorage,
 	MeshRestartIgnored,
 	StructOffsetPastStride,
+	HtileFillNotClear,
+	HtilePartFill,
+	HtileTileWrites,
+	HtileRead,
+	HtileCopiedOver,
+	HtileSetBeforeDepth,
 	Count
 };
 
