@@ -252,7 +252,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			    total_size += Common::AlignUp(end - start, 64);
 		    });
 		    m_gpu_modified_ranges.Subtract(address, bytes);
-		    ForgetColorMetadataChecks(address, bytes);
+		    ForgetMetadataChecks(address, bytes);
 		    SupersedePublishes(address, bytes);
 	    });
 	if (copies.empty()) {
@@ -545,7 +545,7 @@ void BufferCache::ConfirmPublish(const std::shared_ptr<PublishBatch>& batch) {
 			continue;
 		}
 		m_gpu_modified_ranges.Subtract(entry.vaddr, entry.size);
-		ForgetColorMetadataChecks(entry.vaddr, entry.size);
+		ForgetMetadataChecks(entry.vaddr, entry.size);
 	}
 	for (const auto& entry: *batch) {
 		if (entry.superseded) {
@@ -773,7 +773,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
 		m_gpu_modified_ranges.Add(vaddr, size);
-		ForgetColorMetadataChecks(vaddr, size);
+		ForgetMetadataChecks(vaddr, size);
 		SupersedePublishes(vaddr, size);
 		m_hot_ranges.ForEachInRange(vaddr, size, [this](uint64_t start, uint64_t end) {
 			m_publish_ranges.Add(start, end - start);
@@ -807,6 +807,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 	});
 }
 
+static constexpr uint64_t HTILE_BLOCK_SIZE = 0x8000;
+
+static uint32_t HtileClearState(uint32_t word) {
+	constexpr uint32_t DEPTH_STATE_MASK   = 0x00fu;
+	constexpr uint32_t STENCIL_STATE_MASK = 0x300u;
+	return ((word & DEPTH_STATE_MASK) == 0 ? 1u : 0u) |
+	       ((word & STENCIL_STATE_MASK) == 0 ? 2u : 0u);
+}
+
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
 		EXIT("BufferCache: fill range must be dword aligned\n");
@@ -821,8 +830,6 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	if (vaddr == 0) {
 		EXIT("BufferCache: invalid fill memory address\n");
 	}
-	m_texture_cache.NoteHtileFill(vaddr, size, value);
-	(void)m_texture_cache.ClearMeta(vaddr);
 	if (!IsRegionGpuModified(vaddr, size)) {
 		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
 		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
@@ -833,6 +840,9 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
 	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
 	dst->Fill(dst_offset, size, value);
+	if (vaddr % HTILE_BLOCK_SIZE == 0 && size % HTILE_BLOCK_SIZE == 0) {
+		m_htile_clears[HtileClearState(value)].Add(vaddr, size);
+	}
 	RecordPendingWrites();
 }
 
@@ -848,9 +858,6 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		EXIT("BufferCache: invalid copy range, src=0x%016" PRIx64 " dst=0x%016" PRIx64
 		     " size=0x%016" PRIx64 " src_gds=%d dst_gds=%d\n",
 		     src_vaddr, dst_vaddr, size, static_cast<int>(src_gds), static_cast<int>(dst_gds));
-	}
-	if (dst_memory && m_texture_cache.FindHtile(dst_vaddr).Valid()) {
-		Common::FidelityCensus::Note(Common::FidelityCensus::Path::HtileCopiedOver);
 	}
 	// A copy into whole levels of a GPU-written image lands on its GPU contents, not stale guest
 	// bytes, while no buffer holds the range.
@@ -910,10 +917,41 @@ bool BufferCache::IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t
 	return true;
 }
 
-void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
+void BufferCache::ForgetMetadataChecks(uint64_t vaddr, uint64_t size) {
 	for (auto& checked: m_checked_color_metadata) {
 		checked.Subtract(vaddr, size);
 	}
+	for (auto& cleared: m_htile_clears) {
+		cleared.Subtract(vaddr, size);
+	}
+}
+
+std::optional<vk::ImageAspectFlags> BufferCache::KnownHtileClears(uint64_t vaddr,
+                                                                  uint64_t size) const {
+	for (uint32_t state = 0; state < m_htile_clears.size(); state++) {
+		if (m_htile_clears[state].Contains(vaddr, size)) {
+			vk::ImageAspectFlags aspects;
+			if ((state & 1u) != 0) aspects |= vk::ImageAspectFlagBits::eDepth;
+			if ((state & 2u) != 0) aspects |= vk::ImageAspectFlagBits::eStencil;
+			return aspects;
+		}
+	}
+	return std::nullopt;
+}
+
+void BufferCache::FillHtile(uint64_t vaddr, uint64_t size, uint32_t word) {
+	auto [buffer, offset] = ObtainBuffer(vaddr, size, true);
+	buffer->Fill(offset, size, word);
+	m_htile_clears[HtileClearState(word)].Add(vaddr, size);
+	RecordPendingWrites();
+}
+
+void BufferCache::MarkHtileRanges(uint64_t vaddr, uint64_t size) {
+	m_htile_clears[HTILE_RANGES_STATE].Add(vaddr, size);
+}
+
+bool BufferCache::HoldsHtileRanges(uint64_t vaddr, uint64_t size) const {
+	return m_htile_clears[HTILE_RANGES_STATE].Contains(vaddr, size);
 }
 
 bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
