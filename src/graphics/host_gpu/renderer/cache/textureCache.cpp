@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/gpu_format.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -1416,7 +1417,17 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	return association;
 }
 
+static OwnershipCensus::Case CensusUse(TextureCache::BindingType type) {
+	switch (type) {
+		case TextureCache::BindingType::Storage: return OwnershipCensus::Case::EStorage;
+		case TextureCache::BindingType::RenderTarget:
+		case TextureCache::BindingType::DepthTarget: return OwnershipCensus::Case::ETarget;
+		default: return OwnershipCensus::Case::ERead;
+	}
+}
+
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
+	const OwnershipCensus::UseScope census_use(CensusUse(desc.type));
 	ValidateImageDesc(desc);
 	EXIT_IF(desc.info.data.Empty());
 	const auto metadata_base_layer = desc.view_info.base_layer;
@@ -2086,7 +2097,19 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
-		if (image.info.data.address != address) {
+		const bool starts_here = image.info.data.address == address;
+		bool       block_piece = false;
+		if (image.info.IsBlock() && !starts_here) {
+			// 09eb30cf6 of CarRamRod-963's fork: nothing renders to a compressed image, so a buffer write inside
+			// one fills a piece of it.
+			const bool inside = address >= image.info.data.address && address + size <= image.info.data.End();
+			block_piece       = inside && !image.IsGpuModified();
+			const auto seen   = block_piece ? OwnershipCensus::Case::BcInside
+			                    : inside    ? OwnershipCensus::Case::BcInsideGpu
+			                                : OwnershipCensus::Case::BcAround;
+			OwnershipCensus::Record(seen, image.info, SpeedLog::g_writer);
+		}
+		if (!starts_here && !block_piece) {
 			if (image.IsGpuModified()) {
 				OwnershipCensus::Record(OwnershipCensus::Case::B2, image.info);
 			}
@@ -2179,8 +2202,16 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	for (const auto id: image_ids) {
 		auto& owner = m_slot_images[id];
 		if (owner.Overlaps(address, size)) {
+			if (owner.info.IsBlock()) {
+				OwnershipCensus::Record(OwnershipCensus::Case::BcCpu, owner.info);
+			}
 			if (owner.IsGpuModified()) {
 				OwnershipCensus::Record(OwnershipCensus::Case::E, owner.info);
+				const bool gpu_thread = GuestGpu::IsGpuThread();
+				OwnershipCensus::Record(
+				    gpu_thread ? OwnershipCensus::Case::ECp : OwnershipCensus::Case::EGame, owner.info,
+				    (gpu_thread ? static_cast<uint64_t>(SpeedLog::g_wait_cause) << 48u : 0) |
+				        (address - owner.info.data.address));
 				owner.census_cpu_offset = address - owner.info.data.address;
 			}
 			owner.MarkCpuDirty();

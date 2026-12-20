@@ -11,14 +11,29 @@
 #include <cstddef>
 #include <cstdint>
 #include <fmt/format.h>
+#include <utility>
 
 namespace Libs::Graphics::OwnershipCensus {
 
 // BcWrite: the guest writes a compressed texture in a way the host has no raw view for; BcCopy: raw and BC image swap bytes.
 // ERead, EStorage, ETarget: how an image is used next after a CPU write into it dropped its GPU contents.
-enum class Case : uint8_t { A, B2, B3, D, E, EUpload, H, BcWrite, BcCopy, ERead, EStorage, ETarget, Count };
+// ECp, EGame: that write came from the GPU thread (shader = packet << 48 | offset in the image) or from game code.
+// BcInside: a GPU buffer write inside a compressed image, refreshed since r8; BcInsideGpu: the same over a raw GPU write,
+// not refreshed; BcAround: the written range only overlaps it, not refreshed; BcCpu: CPU write. shader = writing shader.
+enum class Case : uint8_t { A, B2, B3, D, E, EUpload, H, BcWrite, BcCopy, ERead, EStorage, ETarget, ECp, EGame, BcInside, BcInsideGpu, BcAround, BcCpu, Count };
 
 inline thread_local Case g_use = Case::ERead;
+
+class UseScope {
+public:
+	explicit UseScope(Case use): m_previous(std::exchange(g_use, use)) {}
+	~UseScope() { g_use = m_previous; }
+	UseScope(const UseScope&)            = delete;
+	UseScope& operator=(const UseScope&) = delete;
+
+private:
+	Case m_previous;
+};
 
 inline constexpr size_t kCases       = static_cast<size_t>(Case::Count);
 inline constexpr size_t kMaxExamples = 8;
@@ -78,13 +93,17 @@ inline void Record(Case c, const ImageInfo& info, uint64_t shader_hash = 0) noex
 inline void Report() {
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[OWNER] A={} B2={} B3={} D={} E={} EUpload={} H={} BcWrite={} "
-	    "BcCopy={} ERead={} EStorage={} ETarget={}\n",
+	    "BcCopy={} ERead={} EStorage={} ETarget={} ECp={} EGame={} BcInside={} BcInsideGpu={} BcAround={} "
+	    "BcCpu={}\n",
 	    Count(Case::A), Count(Case::B2),
 	    Count(Case::B3), Count(Case::D), Count(Case::E), Count(Case::EUpload),
 	    Count(Case::H), Count(Case::BcWrite), Count(Case::BcCopy),
-	    Count(Case::ERead), Count(Case::EStorage), Count(Case::ETarget)));
+	    Count(Case::ERead), Count(Case::EStorage), Count(Case::ETarget),
+	    Count(Case::ECp), Count(Case::EGame), Count(Case::BcInside), Count(Case::BcInsideGpu),
+	    Count(Case::BcAround), Count(Case::BcCpu)));
 	constexpr std::array<const char*, kCases> names {"A", "B2", "B3", "D", "E", "EUpload", "H",
-	                                                  "BcWrite", "BcCopy", "ERead", "EStorage", "ETarget"};
+	                                                  "BcWrite", "BcCopy", "ERead", "EStorage", "ETarget", "ECp", "EGame",
+	                                                  "BcInside", "BcInsideGpu", "BcAround", "BcCpu"};
 	for (size_t c = 0; c < kCases; c++) {
 		for (size_t i = 0; i < kMaxExamples; i++) {
 			auto&    example = Detail::g_examples[c][i];
