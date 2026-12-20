@@ -587,6 +587,34 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	if (!resource.r128 && descriptor.MetaCompress() && tile != Prospero::TileMode::kDepth) {
 		desc.info.metadata.kind = ImageMetadataKind::Dcc;
 	}
+	if (samples == 1u && desc.info.IsTiled() &&
+	    !(tile == Prospero::TileMode::kDepth && desc.info.IsDepth() && levels == 1u)) {
+		TileSurfaceLayout             lab_surface {};
+		std::array<TileMipLayout, 16> lab_mips {};
+		TileTextureElementLayout      lab_element {};
+		const TileSurfaceDescription  lab_check {format,
+		                                         tile,
+		                                         volume ? TileSurfaceDimension::Dim3D
+		                                                : TileSurfaceDimension::Dim2D,
+		                                         width,
+		                                         height,
+		                                         volume ? depth : 1u,
+		                                         levels,
+		                                         image_layers};
+		if (!TileGetTextureElementLayout(format, lab_element) ||
+		    !TileGetTiledTextureLayout(lab_check, lab_surface, lab_mips.data())) {
+			static std::atomic<uint32_t> lab_stray {0};
+			if (lab_stray.fetch_add(1) < 64u) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[lab-2385] texture without a valid layout reads 0: address=0x{:x} {}x{}x{} "
+				    "levels={} layers={} format={} tile={} heap={} words={:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x}\n",
+				    address, width, height, depth, levels, image_layers,
+				    static_cast<uint32_t>(format), static_cast<uint32_t>(tile), resource.heap,
+				    descriptor.fields[0], descriptor.fields[1], descriptor.fields[2], descriptor.fields[3], descriptor.fields[4], descriptor.fields[5], descriptor.fields[6], descriptor.fields[7]));
+			}
+			return {.layout = vk::ImageLayout::eGeneral};
+		}
+	}
 	if (levels > physical_levels) {
 		if (!ResolveTextureMipView(desc.info, physical_levels,
 		                           !resource.r128 && descriptor.MetaCompress(), view_levels,
