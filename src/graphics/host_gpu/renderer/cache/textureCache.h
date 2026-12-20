@@ -15,8 +15,6 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <algorithm>
-#include <bitset>
-#include <map>
 #include <mutex>
 #include <type_traits>
 #include <unordered_set>
@@ -81,10 +79,8 @@ public:
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
 
-	[[nodiscard]] bool IsMeta(uint64_t address);
-	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
-	[[nodiscard]] bool ClearMeta(uint64_t address);
-	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	void ApplyHtileClears(ImageId id, const ImageDesc& desc, uint32_t metadata_base_layer,
+	                      const vk::ClearDepthStencilValue& clear);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
@@ -96,13 +92,6 @@ public:
 	void RunGarbageCollector();
 
 private:
-	struct MetaDataInfo {
-		// PS5 DB_DEPTH_VIEW encodes 13-bit base and last array-slice indices.
-		std::bitset<8192> clear_mask;
-		// The depth image that last acquired this HTile range.
-		ImageId owner;
-	};
-
 	struct OverlapResult {
 		ImageId image;
 		int32_t mip   = -1;
@@ -278,7 +267,6 @@ private:
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
-	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
