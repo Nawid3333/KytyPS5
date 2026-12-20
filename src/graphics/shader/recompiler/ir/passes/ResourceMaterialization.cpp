@@ -1699,7 +1699,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
 	last_failure.clear();
 	for (auto& keys: program.selector_keys) keys.resolved = false;
-	if (!program.resource_tracking_complete) return false;
+	if (!program.resource_tracking_complete)
+		return SpecializationFail("resource tracking is incomplete");
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
@@ -1721,7 +1722,9 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			    !uses_workgroup_count(program.descriptor_sources[source])) continue;
 			if ((runtime.indirect_args_address & 3u) != 0u ||
 			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
-			               observed, workgroup_counts)) return false;
+			               observed, workgroup_counts))
+				return SpecializationFail(fmt::format("workgroup counts at 0x{:x} cannot be read",
+				                                      runtime.indirect_args_address));
 			observed.workgroup_counts = workgroup_counts;
 			break;
 		}
