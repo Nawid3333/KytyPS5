@@ -14,6 +14,8 @@
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
+#include <string>
+#include <string_view>
 #include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -30,7 +32,11 @@ namespace {
 
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
+thread_local std::string last_failure;
+
 bool SpecializationFail(std::string_view message) {
+	if (!last_failure.empty()) last_failure += "; ";
+	last_failure += message;
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
 	return false;
@@ -1639,8 +1645,13 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	return plan;
 }
 
+std::string_view LastMaterializationFailure() {
+	return last_failure;
+}
+
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+	last_failure.clear();
 	for (auto& keys: program.selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
