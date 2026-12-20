@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include "common/assert.h"
@@ -346,6 +347,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Submit);
 	EXIT_IF(m_command.IsInvalid());
 
 	m_command.End();

@@ -160,6 +160,24 @@ std::string WaitName(uint32_t cause) {
 	}
 }
 
+constexpr std::array<const char*, static_cast<size_t>(Phase::Count)> PHASE_NAMES {
+    "packets and registers", "shader resources", "pipelines", "textures", "texture uploads", "buffers",
+    "render targets", "descriptors", "draw recording", "page protection", "submits", "waiting for the GPU"};
+
+std::string TakePhases(double seconds) {
+	std::array<std::pair<uint64_t, const char*>, PHASE_NAMES.size()> phases;
+	for (size_t i = 0; i < phases.size(); i++) {
+		phases[i] = {g_phase_ns[i].exchange(0, std::memory_order_relaxed), PHASE_NAMES[i]};
+	}
+	std::ranges::sort(phases, std::greater {});
+	std::string text = "[SPEED]   guest GPU thread by work, ms per second: ";
+	for (size_t i = 0; i < phases.size(); i++) {
+		text += fmt::format("{}{} {:.0f}", i == 0 ? "" : ", ", phases[i].second,
+		                    static_cast<double>(phases[i].first) * 1e-6 / seconds);
+	}
+	return text + "\n";
+}
+
 std::string TakeWaits(double seconds) {
 	struct Shown {
 		uint32_t cause       = 0;
@@ -359,6 +377,7 @@ void Flip() {
         rate(Counter::TextureDownloadBytes) * MB, rate(Counter::BufferUploadBytes) * MB,
         rate(Counter::BufferDownloadBytes) * MB, rate(Counter::GpuFaults));
 
+	text += TakePhases(seconds);
 	text += TakeWaits(seconds);
 	text += TakeFaults(seconds);
 

@@ -42,6 +42,7 @@ void MasterSemaphore::Refresh() {
 }
 
 void MasterSemaphore::Wait(uint64_t tick) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::GpuWait);
 	if (IsFree(tick)) {
 		return;
 	}
