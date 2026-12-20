@@ -7640,6 +7640,17 @@ public:
               ImageHeapTestAccess::ImageOf(heap, filtered.slots[table_size / 4u]) == added,
               "a table grown again after shrinking missed its descriptor");
 
+      // A texture the heap cannot show counts only while the table holds its record.
+      draw();
+      write(table_size / 32u + 1u, raw_depth);
+      const IR::ImageHeapRequest grown_unfiltered{table, table_size * 2u, 32u, 0u, table_size / 16u, &unfiltered};
+      Require(name, "dropped texture", heap.Acquire(grown_unfiltered, view) && view.drops_images,
+              "the heap did not report a texture it reads as null");
+      draw();
+      Require(name, "dropped texture past the end", acquire(unfiltered) && !view.drops_images,
+              "a shrunk table still reported a texture past its end");
+      draw();
+
       heap.UnmapMemory(table, table_size);
       Require(name, "unmapped table",
               ImageHeapTestAccess::MemoryCount(heap) == 0u &&

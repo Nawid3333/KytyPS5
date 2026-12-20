@@ -494,6 +494,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 			const auto slot = static_cast<uint32_t>((view->first + probe * view->step) / 4u);
 			Assign(*view, slot, 0u);
 			view->converted.erase(slot);
+			view->dropped.erase(slot);
 		}
 		view->count       = count;
 		const auto slots  = view->slots.size();
