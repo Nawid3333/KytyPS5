@@ -227,8 +227,18 @@ bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRu
 }
 
 void PipelineCache::Program::RefreshResources(const ShaderRecompiler::IR::SrtRuntime& runtime) {
-	if (ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
-	                                               specialization)) {
+	ShaderRecompiler::IR::g_lab_counted_entries.store(0, std::memory_order_relaxed);
+	const bool lab_resolved = ShaderRecompiler::IR::MaterializeResources(
+	    resource_plan, runtime, resources, specialization);
+	const auto lab_entries =
+	    ShaderRecompiler::IR::g_lab_counted_entries.load(std::memory_order_relaxed);
+	static std::atomic<uint32_t> lab_lines {0};
+	if (lab_entries > 65536u && lab_lines.fetch_add(1, std::memory_order_relaxed) < 32u) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[lab-2385] list past the old limit of 65536: {} entries, shader 0x{:016x}\n",
+		    lab_entries, resource_plan.shader_hash));
+	}
+	if (lab_resolved) {
 		return;
 	}
 	const auto reason = ShaderRecompiler::IR::LastMaterializationFailure();

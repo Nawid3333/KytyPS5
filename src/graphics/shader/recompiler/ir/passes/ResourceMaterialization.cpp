@@ -411,6 +411,7 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 				    fmt::format("counted selector row={} of {} length={} total={} stride={}", row,
 				                lengths.size(), length, total, rows.stride));
 		}
+		g_lab_counted_entries.store(total, std::memory_order_relaxed);
 		std::vector<bool>     seen(MaxIndirectDescriptorProbes);
 		std::vector<uint32_t> batch;
 		for (size_t row = 0; row < lengths.size();) {

@@ -3,6 +3,7 @@
 
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
+#include <atomic>
 #include <string_view>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -68,6 +69,7 @@ bool                 LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePl
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 [[nodiscard]] std::string_view LastMaterializationFailure();
+inline std::atomic<uint64_t> g_lab_counted_entries {0};
 
 // Applies an already-derived specialization to native IR before layout and emission.
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);
