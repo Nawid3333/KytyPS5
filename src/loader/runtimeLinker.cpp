@@ -15,6 +15,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
@@ -27,6 +28,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -656,8 +658,13 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
 			return true;
 		}
+		const auto fault_start = std::chrono::steady_clock::now();
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+			const auto fault_time = std::chrono::steady_clock::now() - fault_start;
+			Libs::Graphics::SpeedLog::MemoryFault(
+			    info->access_violation_vaddr, access == GpuAccess::Write,
+			    static_cast<uint64_t>(std::chrono::nanoseconds(fault_time).count()));
 			return true;
 		}
 	}
@@ -684,6 +691,10 @@ ReportUnhandledHostException(const Common::HostException::ExceptionInfo& excepti
 	               info->rax, info->rbx, info->rcx, info->rdx, info->rsi, info->rdi, info->rbp,
 	               info->rsp, info->r8, info->r9, info->r10, info->r11, info->r12, info->r13,
 	               info->r14, info->r15);
+	if (Common::HostException::HostModule module;
+	    Common::HostException::FindHostModule(info->exception_address, module)) {
+		fmt::format_to(out, "pc: {}+0x{:x}\n", module.name, info->exception_address - module.base);
+	}
 	if (IsReadableRange(info->exception_address - 48, 96)) {
 		const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 48);
 		fmt::format_to(out, "code (pc-48 .. pc+48, fault at byte 48):");

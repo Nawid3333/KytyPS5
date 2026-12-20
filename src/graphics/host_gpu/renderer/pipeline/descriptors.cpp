@@ -29,6 +29,8 @@
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
+
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -823,6 +825,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto& snapshot = *prepared.runtime->resources;
 	const auto& layout   = program.bindings;
 
+	const SpeedLog::WriterScope writer(program.shader_hash);
 	prepared.buffers.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 	std::fill(prepared.shader_data.begin() + layout.memory_offset_dword,
 	          prepared.shader_data.end(), 0);

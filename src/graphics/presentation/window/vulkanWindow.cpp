@@ -531,8 +531,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    driver.driverID == vk::DriverId::eAmdProprietary &&
 	    std::string_view(driver.driverInfo.data()).find("AMD proprietary shader compiler") !=
 	        std::string_view::npos;
-	LOGF("Select device: %s\n", graphics.physical_device_properties.deviceName.data());
-	LOGF("Vulkan driver: %s %s\n", driver.driverName.data(), driver.driverInfo.data());
+
+	const auto api = graphics.physical_device_properties.apiVersion;
+	LOGF("Select device: %s\nDevice driver: %s %s, Vulkan %u.%u.%u\n",
+	     graphics.physical_device_properties.deviceName.data(), driver.driverName.data(),
+	     driver.driverInfo.data(), VK_VERSION_MAJOR(api), VK_VERSION_MINOR(api),
+	     VK_VERSION_PATCH(api));
 
 	const auto subgroup_stages = subgroup_control.requiredSubgroupSizeStages;
 	graphics.subgroup_size     = properties11.subgroupSize;

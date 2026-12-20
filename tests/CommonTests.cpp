@@ -23,6 +23,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <utility>
 
 #ifdef __linux__
 #include <sched.h>
@@ -70,6 +71,19 @@ bool MakeBaseWritable(const Common::HostException::ExceptionInfo& info) {
 
 bool RefuseFault(const Common::HostException::ExceptionInfo& /*info*/) {
 	return false;
+}
+
+TEST(HostException, NamesTheModuleOfAHostAddress) {
+	namespace HostException = Common::HostException;
+	HostException::HostModule own;
+	const auto                address = reinterpret_cast<uint64_t>(&RefuseFault);
+	ASSERT_TRUE(HostException::FindHostModule(address, own));
+	EXPECT_TRUE(std::string_view(own.name).starts_with("common_tests"));
+	EXPECT_LT(own.base, address);
+	HostException::HostModule none;
+	const uint64_t            local = 0;
+	EXPECT_FALSE(HostException::FindHostModule(reinterpret_cast<uint64_t>(&local), none));
+	EXPECT_FALSE(HostException::FindHostModule(0, none));
 }
 
 TEST(HostException, TheFirstHandlerStaysInstalledAndResolvesFaults) {
@@ -295,6 +309,63 @@ TEST(Log, FileGetsPlainTextAndTheConsoleGetsEachLineOnce) {
 		    std::_Exit(file_ok && console_ok && silent_ok ? 0 : 1);
 	    },
 	    testing::ExitedWithCode(0), "");
+}
+
+TEST(Assert, FatalReportNamesTheGameOnceItIsKnown) {
+	const auto dir = std::filesystem::temp_directory_path() / "kyty_fatal_report_game_test";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	const std::string                         cut_title = std::string(255, 'a') + "\xc3\xa9";
+	const std::pair<std::string, std::string> cases[]   = {
+	    {"", ""},
+	    {"PPSA01341, 01.000.000, Demon's Souls", "\nGame: PPSA01341, 01.000.000, Demon's Souls\n"},
+	    {cut_title, "\nGame: " + std::string(255, 'a') + "\n"},
+	    {"PPSA01341, 01.000.000, Two\r\nLines", "\nGame: PPSA01341, 01.000.000, Two  Lines\n"},
+	};
+	for (const auto& game_case: cases) {
+		EXPECT_EXIT(
+		    {
+			    std::filesystem::create_directories(dir);
+			    std::freopen((dir / "console.txt").string().c_str(), "wb", stdout);
+			    Config::Initialize();
+			    Config::ConfigOptions options;
+			    options.printf_direction   = Config::LogDirection::File;
+			    options.printf_output_file = dir / "log.txt";
+			    Config::Load(options);
+			    Log::Initialize();
+			    if (!game_case.first.empty()) {
+				    Common::SetDbgReportGame(game_case.first);
+			    }
+			    EXIT("stop\n");
+		    },
+		    testing::ExitedWithCode(FATAL_EXIT_STATUS), "");
+		const auto log = ReadAll(dir / "log.txt");
+		EXPECT_TRUE(log.starts_with("--- Build ---\n")) << log;
+		if (game_case.second.empty()) {
+			EXPECT_EQ(log.find("Game: "), std::string::npos) << log;
+		} else {
+			EXPECT_NE(log.find(game_case.second + "--- Error ---\nstop\n in "), std::string::npos) << log;
+		}
+		EXPECT_NE(log.find("--- Error ---\nstop\n in "), std::string::npos) << log;
+		EXPECT_EQ(ReadAll(dir / "console.txt"), log);
+		std::filesystem::remove_all(dir, ec);
+	}
+}
+
+TEST(StringUtils, JoinArgumentsQuotesEmptyArgumentsAndArgumentsWithSpaces) {
+	EXPECT_EQ(Common::JoinArguments({}, "--user-name"), "");
+	EXPECT_EQ(Common::JoinArguments({"--game", "D:/My Games/Demon's Souls", "--playgo-hack", "",
+	                                 "a\tb"},
+	                                "--user-name"),
+	          "--game \"D:/My Games/Demon's Souls\" --playgo-hack \"\" \"a\tb\"");
+}
+
+TEST(StringUtils, JoinArgumentsHidesTheValueAfterTheHiddenOption) {
+	EXPECT_EQ(Common::JoinArguments({"--user-name", "Player One", "--redzone"}, "--user-name"),
+	          "--user-name <hidden> --redzone");
+	EXPECT_EQ(Common::JoinArguments({"--redzone", "--user-name"}, "--user-name"),
+	          "--redzone --user-name");
+	EXPECT_EQ(Common::JoinArguments({"Player One"}, "--user-name"), "\"Player One\"");
 }
 
 TEST(StringUtils, PathRoundTripsUtf8) {
