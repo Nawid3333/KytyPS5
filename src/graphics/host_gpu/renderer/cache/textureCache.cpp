@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/fidelityCensus.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -1575,9 +1576,18 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 			m_resolve_cache.Invalidate();
 		}
 		if (inserted && image.info.htile_initial_clear) {
+			uint32_t word = 0;
+			if (m_buffer_cache.IsRegionGpuModified(desc.info.metadata.range.address,
+			                                       desc.info.metadata.range.size) ||
+			    (LibKernel::Memory::TryReadBacking(desc.info.metadata.range.address, &word,
+			                                       sizeof(word)) &&
+			     word != 0)) {
+				Common::FidelityCensus::Note(Common::FidelityCensus::Path::HtileSetBeforeDepth);
+			}
 			metadata->second.clear_mask.set();
 		}
 		metadata->second.owner = id;
+		metadata->second.range = desc.info.metadata.range;
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -2093,6 +2103,30 @@ bool TextureCache::IsMeta(uint64_t address) {
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);
 	return found != m_surface_metas.end();
+}
+
+GuestRange TextureCache::FindHtile(uint64_t address) {
+	std::scoped_lock lock {m_lock};
+	auto             found = m_surface_metas.upper_bound(address);
+	if (found == m_surface_metas.begin()) {
+		return {};
+	}
+	const auto range = std::prev(found)->second.range;
+	return address < range.End() ? range : GuestRange {};
+}
+
+void TextureCache::NoteHtileFill(uint64_t address, uint64_t size, uint32_t value) {
+	const auto htile = FindHtile(address);
+	if (!htile.Valid()) {
+		return;
+	}
+	constexpr uint32_t HTILE_ZMASK = 0xfu;
+	if ((value & HTILE_ZMASK) != 0) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::HtileFillNotClear);
+	}
+	if (address != htile.address || size != htile.size) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::HtilePartFill);
+	}
 }
 
 bool TextureCache::IsMetaCleared(uint64_t address, uint32_t slice) {
