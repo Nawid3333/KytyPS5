@@ -120,6 +120,19 @@ static bool BeginTreeTrace(RenderContext& context, const Program& program,
 	return true;
 }
 
+static bool SkipsRe2Walk(uint64_t hash) {
+	constexpr uint32_t WALK_HASH  = 0x8f7ea6eeu;
+	constexpr uint32_t HASH_SHIFT = 32;
+	if (static_cast<uint32_t>(hash >> HASH_SHIFT) != WALK_HASH) {
+		return false;
+	}
+	static std::atomic_bool logged {false};
+	if (!logged.exchange(true)) {
+		Log::WriteToConsoleAndLog("[LAB] the RE2 BVH walk 0x8f7ea6ee is skipped in this test build\n");
+	}
+	return true;
+}
+
 static void RefreshAccessedHtile(RenderContext& context, const ShaderStageRuntime& stage) {
 	for (const auto& buffer: stage.resources->buffers) {
 		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(buffer);
@@ -398,6 +411,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
+	if (SkipsRe2Walk(program.shader_hash)) {
+		ResetBindings();
+		return;
+	}
 	if (resources.specialization_reads.empty() &&
 	    TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y, thread_group_z,
 	                          mode)) {
