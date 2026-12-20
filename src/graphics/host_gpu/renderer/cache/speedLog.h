@@ -19,7 +19,8 @@ struct Upload {
 constexpr uint32_t WAIT_DRAW_COUNT = 256;
 constexpr uint32_t WAIT_NO_PACKET  = 257;
 constexpr uint32_t WAIT_GUEST_READ = 258;
-constexpr uint32_t WAIT_CAUSES     = 259;
+constexpr uint32_t WAIT_BACKGROUND = 259;
+constexpr uint32_t WAIT_CAUSES     = 260;
 
 inline thread_local uint32_t g_wait_cause = WAIT_NO_PACKET;
 

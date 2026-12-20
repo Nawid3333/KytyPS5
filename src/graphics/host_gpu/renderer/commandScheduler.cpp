@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/deviceLossDiag.h"
 
 #include <algorithm>
@@ -266,6 +267,7 @@ bool CommandScheduler::HasPendingPriorityOperations() {
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
+	const SpeedLog::WaitScope wait_scope(SpeedLog::WAIT_BACKGROUND);
 	while (!stop.stop_requested()) {
 		PendingOperation operation;
 		{

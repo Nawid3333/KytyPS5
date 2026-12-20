@@ -140,6 +140,7 @@ std::string WaitName(uint32_t cause) {
 		case WAIT_DRAW_COUNT: return "indirect draw count";
 		case WAIT_NO_PACKET: return "outside packets";
 		case WAIT_GUEST_READ: return "read by the game's CPU code";
+		case WAIT_BACKGROUND: return "background thread (stalls nothing)";
 		case Pm4::IT_NOP: return "NOP";
 		case Pm4::IT_DISPATCH_DIRECT: return "DISPATCH_DIRECT";
 		case Pm4::IT_DISPATCH_INDIRECT: return "DISPATCH_INDIRECT";
