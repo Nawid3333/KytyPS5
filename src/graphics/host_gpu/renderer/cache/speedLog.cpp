@@ -44,6 +44,8 @@ struct Texture {
 	uint32_t              new_images     = 0;
 	uint32_t              cpu_written    = 0;
 	uint32_t              gpu_written    = 0;
+	uint64_t              writer         = 0;
+	uint64_t              written_bytes  = 0;
 	uint64_t              sampled_blocks = 0;
 	uint64_t              changed_blocks = 0;
 };
@@ -113,6 +115,16 @@ std::string TakeWaits(double seconds) {
 		                    static_cast<double>(wait.nanoseconds) * 1e-6 / seconds);
 	}
 	return text.empty() ? text : text + "\n";
+}
+
+std::string Writer(const Texture& texture) {
+	if (texture.gpu_written == 0) {
+		return {};
+	}
+	const auto size = static_cast<double>(texture.written_bytes) * 1e-6;
+	return texture.writer == 0
+	           ? fmt::format(" (last: fill or copy packet, {:.2f} MB)", size)
+	           : fmt::format(" (last: shader {:016x}, {:.2f} MB)", texture.writer, size);
 }
 
 State& GetState() {
@@ -205,6 +217,10 @@ void TextureUpload(const ImageInfo& info, const Upload& upload) {
 	texture.uploads++;
 	texture.cpu_written += upload.cpu_written ? 1 : 0;
 	texture.gpu_written += upload.gpu_written ? 1 : 0;
+	if (upload.gpu_written) {
+		texture.writer        = upload.writer;
+		texture.written_bytes = upload.written_bytes;
+	}
 	if (upload.cpu_written && !upload.gpu_written) {
 		SampleBlocks(state, key, texture);
 	}
@@ -261,10 +277,10 @@ void Flip() {
 	shown.resize(count);
 	for (const auto* t: shown) {
 		text += fmt::format("[SPEED]   texture 0x{:x} {}x{}x{} layers {} mips {} format {}: {} uploads of {:.2f} MB, "
-		                    "CPU wrote {}, GPU wrote {}, new image {}, changed blocks {} of {}\n",
+		                    "CPU wrote {}, GPU wrote {}{}, new image {}, changed blocks {} of {}\n",
 		                    t->address, t->extent.width, t->extent.height, t->extent.depth, t->layers,
 		                    t->levels, t->format, t->uploads, static_cast<double>(t->size) * MB,
-		                    t->cpu_written, t->gpu_written, t->new_images, t->changed_blocks,
+		                    t->cpu_written, t->gpu_written, Writer(*t), t->new_images, t->changed_blocks,
 		                    t->sampled_blocks);
 	}
 	for (auto& [key, texture]: state.textures) {

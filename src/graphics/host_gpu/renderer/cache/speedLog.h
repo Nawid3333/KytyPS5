@@ -12,6 +12,8 @@ struct Upload {
 	uint64_t image         = 0;
 	bool     cpu_written   = false;
 	bool     gpu_written   = false;
+	uint64_t writer        = 0;
+	uint64_t written_bytes = 0;
 };
 
 constexpr uint32_t WAIT_DRAW_COUNT = 256;
@@ -20,6 +22,19 @@ constexpr uint32_t WAIT_GUEST_READ = 258;
 constexpr uint32_t WAIT_CAUSES     = 259;
 
 inline thread_local uint32_t g_wait_cause = WAIT_NO_PACKET;
+
+inline thread_local uint64_t g_writer = 0;
+
+class WriterScope {
+public:
+	explicit WriterScope(uint64_t shader): m_previous(std::exchange(g_writer, shader)) {}
+	~WriterScope() { g_writer = m_previous; }
+	WriterScope(const WriterScope&)            = delete;
+	WriterScope& operator=(const WriterScope&) = delete;
+
+private:
+	uint64_t m_previous;
+};
 
 class WaitScope {
 public:

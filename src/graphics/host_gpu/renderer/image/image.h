@@ -99,6 +99,9 @@ public:
 	void               MarkGpuModified() noexcept { m_gpu_modified = true; }
 	void               ClearGpuModified() noexcept { m_gpu_modified = false; }
 
+	uint64_t speed_writer        = 0;
+	uint64_t speed_written_bytes = 0;
+
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
 	void               MarkBufferModified() noexcept {
 		m_buffer_modified = true;

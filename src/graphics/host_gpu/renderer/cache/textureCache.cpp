@@ -1095,7 +1095,9 @@ void TextureCache::InitializeImage(ImageId id) {
 		    image.info,
 		    {.image       = reinterpret_cast<uint64_t>(static_cast<VkImage>(image.backing.image)),
 		     .cpu_written = image.IsCpuDirty(),
-		     .gpu_written = image.IsBufferModified()});
+		     .gpu_written = image.IsBufferModified(),
+		     .writer      = image.speed_writer,
+		     .written_bytes = image.speed_written_bytes});
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
@@ -2062,6 +2064,8 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 		}
 		image.ClearGpuModified();
 		image.MarkBufferModified();
+		image.speed_writer        = SpeedLog::g_writer;
+		image.speed_written_bytes = size;
 	});
 }
 
