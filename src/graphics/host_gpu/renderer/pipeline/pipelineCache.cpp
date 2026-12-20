@@ -111,7 +111,11 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 	Log::WriteToConsoleAndLog(message);
 }
 
+thread_local SpeedLog::LookupWork t_lookup_work;
+
 bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) {
+	t_lookup_work.reads++;
+	t_lookup_work.bytes += values.size_bytes();
 	// Scalar and unformatted buffer dependencies use the same backing as native raw loads.
 	// Image synchronization belongs to formatted buffer bindings, not these reads.
 	return !values.empty() &&
@@ -384,6 +388,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		auto& cached = entry->second;
 		if (cached.skip_dispatch) return nullptr;
 		ShaderModule* module = nullptr;
+		t_lookup_work        = {};
 		const auto lab_begin = SpeedLog::PhaseTime(SpeedLog::Phase::ShaderResources);
 		if (cached.call_source) {
 			source_changed = cached.RefreshCallSource(runtime);
@@ -393,7 +398,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 		if (const auto lab_end = SpeedLog::PhaseTime(SpeedLog::Phase::ShaderResources);
 		    lab_end > lab_begin) {
-			SpeedLog::ShaderLookup(params.hash, lab_end - lab_begin);
+			const auto& info       = cached.resource_plan.info;
+			const auto& found      = cached.resources;
+			t_lookup_work.entries  = found.buffers.size() + found.images.size() + found.samplers.size() -
+			                         info.buffers.size() - info.images.size() - info.samplers.size();
+			t_lookup_work.variants = cached.modules.size();
+			SpeedLog::ShaderLookup(params.hash, lab_end - lab_begin, t_lookup_work);
 		}
 		if (module != nullptr) return bind(*module);
 	}
