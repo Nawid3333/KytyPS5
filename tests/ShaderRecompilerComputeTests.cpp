@@ -6923,6 +6923,13 @@ public:
     info.resources.levels = 1;
     Common::DebugCounters::SetEnabled(true);
     Libs::Graphics::SpeedLog::Flip();
+    Libs::Graphics::SpeedLog::GpuWait(5'000'000);
+    {
+      const Libs::Graphics::SpeedLog::WaitScope packet(Libs::Graphics::Pm4::IT_DRAW_INDEX_INDIRECT_MULTI);
+      Libs::Graphics::SpeedLog::GpuWait(20'000'000);
+      const Libs::Graphics::SpeedLog::WaitScope count(Libs::Graphics::SpeedLog::WAIT_DRAW_COUNT);
+      Libs::Graphics::SpeedLog::GpuWait(80'000'000);
+    }
     for (uint32_t frame = 0; frame < 101; ++frame) {
       memory[3 * 0x10000 + frame]++;
       Libs::Graphics::SpeedLog::TextureUpload(

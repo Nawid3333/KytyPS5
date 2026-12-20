@@ -8,6 +8,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -344,7 +345,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
-	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write] {
+	const auto cause = GuestGpu::IsGpuThread() ? SpeedLog::g_wait_cause : SpeedLog::WAIT_GUEST_READ;
+	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, cause] {
+		const SpeedLog::WaitScope scope(cause);
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}
