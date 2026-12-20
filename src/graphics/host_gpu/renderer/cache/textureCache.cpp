@@ -693,20 +693,12 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	}
 	// A texel alias has no HTile and may write only some tiles before the next depth bind, so a
 	// single-subresource depth image first applies the clear that bind would load.
-	const auto htile = cached.info.metadata.range;
 	if (cached.info.metadata.kind == ImageMetadataKind::Htile && !info.IsDepth() &&
 	    cached.info.resources == ImageSubresources {} &&
-	    (ImageAspectMask(cached.backing.format) & vk::ImageAspectFlagBits::eDepth) &&
-	    m_buffer_cache.KnownHtileClears(htile.address, htile.size)
-	            .value_or(vk::ImageAspectFlags {}) &
-	        vk::ImageAspectFlagBits::eDepth) {
-		vk::ClearValue clear {};
-		clear.depthStencil.depth =
-		    std::bit_cast<float>(static_cast<uint32_t>(cached.info.metadata.clear_word));
-		ClearImage(m_scheduler.Current(), cached_id, cached.backing.format,
-		           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
-		m_buffer_cache.FillHtile(htile.address, htile.size,
-		                         ExpandedHtileWord(cached.info.metadata));
+	    (ImageAspectMask(cached.backing.format) & vk::ImageAspectFlagBits::eDepth)) {
+		ClearHtile(cached_id, cached.info.metadata, cached.info.metadata.range, 0,
+		           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1},
+		           {std::bit_cast<float>(static_cast<uint32_t>(cached.info.metadata.clear_word)), 0});
 	}
 	// The copy below covers only the cached layers and levels; the rest start from guest memory.
 	if (info.resources.levels > cached.info.resources.levels ||
@@ -2068,46 +2060,57 @@ void TextureCache::ApplyHtileClears(ImageId id, const ImageDesc& desc, uint32_t 
 	if (metadata.kind != ImageMetadataKind::Htile) {
 		return;
 	}
-	const auto& view       = desc.view_info;
-	const auto  slice_size = metadata.range.size / desc.info.resources.layers;
-	const auto  address    = metadata.range.address + slice_size * metadata_base_layer;
-	const auto  size       = slice_size * view.layer_count;
-	const auto  known      = m_buffer_cache.KnownHtileClears(address, size);
-	const auto  aspects =
-	    view.aspect & (metadata.stencil_compressed
-	                       ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
-	                       : vk::ImageAspectFlags {vk::ImageAspectFlagBits::eDepth});
-	if (known && !(*known & aspects)) {
+	const auto&      view       = desc.view_info;
+	const auto       slice_size = metadata.range.size / desc.info.resources.layers;
+	std::scoped_lock lock {m_lock};
+	ClearHtile(id, metadata,
+	           {metadata.range.address + slice_size * metadata_base_layer,
+	            slice_size * view.layer_count},
+	           metadata_base_layer,
+	           {view.aspect & (metadata.stencil_compressed
+	                               ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
+	                               : vk::ImageAspectFlags {vk::ImageAspectFlagBits::eDepth}),
+	            0, 1, view.base_layer, view.layer_count},
+	           clear);
+}
+
+void TextureCache::ClearHtile(ImageId id, const ImageMetadataInfo& metadata, GuestRange words,
+                              uint32_t first_slice, vk::ImageSubresourceRange range,
+                              const vk::ClearDepthStencilValue& clear) {
+	const auto known = m_buffer_cache.KnownHtileClears(words.address, words.size);
+	if ((known && !(*known & range.aspectMask)) ||
+	    !m_scheduler.Context().IsMapped(words.address, words.size)) {
 		return;
 	}
-	std::scoped_lock lock {m_lock};
-	auto&            image = m_slot_images[id];
+	auto& image = m_slot_images[id];
 	if (known) {
+		range.aspectMask &= *known;
 		vk::ClearValue value {};
 		value.depthStencil = clear;
-		ClearImage(m_scheduler.Current(), id, image.backing.format,
-		           {*known & aspects, 0, 1, view.base_layer, view.layer_count}, value);
+		ClearImage(m_scheduler.Current(), id, image.backing.format, range, value);
 	} else {
 		TrackImage(id);
 		RefreshImage(id);
-		const auto [buffer, offset] = m_buffer_cache.ObtainBuffer(address, size, false);
-		for (uint32_t layer = 0; layer < view.layer_count; layer++) {
-			m_blit_helper.ClearHtileTiles(image, view.base_layer + layer,
+		const auto slice_size       = words.size / range.layerCount;
+		const auto [buffer, offset] = m_buffer_cache.ObtainBuffer(words.address, words.size, false);
+		for (uint32_t layer = 0; layer < range.layerCount; layer++) {
+			m_blit_helper.ClearHtileTiles(image, range.baseArrayLayer + layer,
 			                              {buffer->Handle(),
 			                               offset + slice_size * layer,
 			                               slice_size,
-			                               {desc.info.extent.width, desc.info.extent.height},
-			                               metadata_base_layer + layer},
-			                              aspects, clear);
+			                               {image.info.extent.width, image.info.extent.height},
+			                               first_slice + layer},
+			                              range.aspectMask, clear);
 		}
 		CommitGpuWrite(image);
-		if (image.info.HasSeparateStencil() && (aspects & vk::ImageAspectFlagBits::eStencil)) {
+		if (image.info.HasSeparateStencil() &&
+		    (range.aspectMask & vk::ImageAspectFlagBits::eStencil)) {
 			const auto stencil_id = AssociateStencil(id, image.info.stencil);
 			TrackImage(stencil_id);
 			CommitGpuWrite(m_slot_images[stencil_id]);
 		}
 	}
-	m_buffer_cache.FillHtile(address, size, ExpandedHtileWord(metadata));
+	m_buffer_cache.FillHtile(words.address, words.size, ExpandedHtileWord(metadata));
 }
 
 bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
