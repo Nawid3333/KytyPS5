@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/pageManager.h"
 
 #include "common/alignment.h"
@@ -186,6 +187,7 @@ struct PageManager::Impl {
 	}
 
 	void Protect(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) noexcept {
+		const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::PageProtection);
 		if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size, mode)) {
 			Fatal("address-space protection failed at 0x%016" PRIx64 ", mode=0x%08" PRIx32, vaddr,
 			      static_cast<uint32_t>(mode));
