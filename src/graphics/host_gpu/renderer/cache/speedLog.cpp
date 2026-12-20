@@ -182,6 +182,10 @@ struct Lookup {
 	std::atomic<uint64_t> shader      = 0;
 	std::atomic<uint64_t> count       = 0;
 	std::atomic<uint64_t> nanoseconds = 0;
+	std::atomic<uint64_t> reads       = 0;
+	std::atomic<uint64_t> bytes       = 0;
+	std::atomic<uint64_t> entries     = 0;
+	std::atomic<uint64_t> variants    = 0;
 };
 
 constexpr size_t LOOKUP_SLOTS  = 8192;
@@ -192,16 +196,19 @@ std::array<Lookup, LOOKUP_SLOTS> g_lookups;
 
 std::string TakeLookups(double seconds) {
 	struct Shown {
-		uint64_t shader      = 0;
-		uint64_t count       = 0;
-		uint64_t nanoseconds = 0;
+		uint64_t   shader      = 0;
+		uint64_t   count       = 0;
+		uint64_t   nanoseconds = 0;
+		LookupWork work;
 	};
 	std::vector<Shown> shown;
 	uint64_t           total = 0;
 	uint64_t           count = 0;
 	for (auto& lookup: g_lookups) {
 		const Shown taken {lookup.shader.load(), lookup.count.exchange(0),
-		                   lookup.nanoseconds.exchange(0)};
+		                   lookup.nanoseconds.exchange(0),
+		                   {lookup.reads.exchange(0), lookup.bytes.exchange(0),
+		                    lookup.entries.exchange(0), lookup.variants.load()}};
 		if (taken.count != 0) {
 			shown.push_back(taken);
 			total += taken.nanoseconds;
@@ -215,9 +222,15 @@ std::string TakeLookups(double seconds) {
 	                               static_cast<double>(count) / seconds, shown.size());
 	shown.resize(std::min(shown.size(), SHOWN_LOOKUPS));
 	for (const auto& lookup: shown) {
-		text += fmt::format(", {:016x} {:.1f} ms in {:.0f}", lookup.shader,
-		                    static_cast<double>(lookup.nanoseconds) * 1e-6 / seconds,
-		                    static_cast<double>(lookup.count) / seconds);
+		const auto each = [&](uint64_t value) {
+			return static_cast<double>(value) / static_cast<double>(lookup.count);
+		};
+		text += fmt::format(", {:016x} {:.1f} ms in {:.0f} (each {:.1f} reads, {:.2f} KB, "
+		                    "{:.1f} table entries; {} variants)",
+		                    lookup.shader, static_cast<double>(lookup.nanoseconds) * 1e-6 / seconds,
+		                    static_cast<double>(lookup.count) / seconds, each(lookup.work.reads),
+		                    each(lookup.work.bytes) / 1024.0, each(lookup.work.entries),
+		                    lookup.work.variants);
 	}
 	return text + "\n";
 }
@@ -327,7 +340,7 @@ void GpuWait(uint64_t nanoseconds) {
 	wait.nanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
 }
 
-void ShaderLookup(uint64_t shader, uint64_t nanoseconds) {
+void ShaderLookup(uint64_t shader, uint64_t nanoseconds, const LookupWork& work) {
 	for (size_t i = 0; i < LOOKUP_PROBES; i++) {
 		auto&    lookup = g_lookups[(shader + i) % LOOKUP_SLOTS];
 		uint64_t owner  = lookup.shader.load(std::memory_order_relaxed);
@@ -337,6 +350,10 @@ void ShaderLookup(uint64_t shader, uint64_t nanoseconds) {
 		if (owner == shader) {
 			lookup.count.fetch_add(1, std::memory_order_relaxed);
 			lookup.nanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
+			lookup.reads.fetch_add(work.reads, std::memory_order_relaxed);
+			lookup.bytes.fetch_add(work.bytes, std::memory_order_relaxed);
+			lookup.entries.fetch_add(work.entries, std::memory_order_relaxed);
+			lookup.variants.store(work.variants, std::memory_order_relaxed);
 			return;
 		}
 	}
