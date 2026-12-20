@@ -93,6 +93,8 @@ public:
 	[[nodiscard]] std::optional<vk::ImageAspectFlags> KnownHtileClears(uint64_t vaddr,
 	                                                                   uint64_t size) const;
 	void               FillHtile(uint64_t vaddr, uint64_t size, uint32_t word);
+	void               MarkHtileRanges(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool HoldsHtileRanges(uint64_t vaddr, uint64_t size) const;
 	void               ProcessFaultBuffer();
 	// Uploads the CPU-dirty bytes of the queued ranges `mapped` covers behind one barrier pair.
 	void SynchronizeBda(const RangeSet& mapped);
@@ -165,8 +167,8 @@ private:
 	RangeSet                                          m_gpu_modified_ranges;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
-	static constexpr uint32_t                         HTILE_CLEAR_STATES = 4;
-	std::array<RangeSet, HTILE_CLEAR_STATES>          m_htile_clears;
+	static constexpr uint32_t                         HTILE_RANGES_STATE = 4;
+	std::array<RangeSet, HTILE_RANGES_STATE + 1>      m_htile_clears;
 	MemoryTracker                                     m_memory_tracker;
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;

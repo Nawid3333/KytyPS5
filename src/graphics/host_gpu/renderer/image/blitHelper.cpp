@@ -5,6 +5,8 @@
 #include "gpu_blit_shaders/gpu_blit_color_to_ms_depth_spv.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_htile_clear_spv.h"
+#include "gpu_blit_shaders/gpu_htile_expand_depth_spv.h"
+#include "gpu_blit_shaders/gpu_htile_from_depth_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -24,7 +26,7 @@ struct HtileClearPush {
 	uint32_t state_mask;
 };
 
-constexpr vk::Extent2D HTILE_BLOCK_EXTENT {1024, 512};
+constexpr uint32_t HTILE_BLOCK_WIDTH = 1024;
 
 uint32_t HtileSliceXor(uint32_t slice, uint32_t samples) {
 	constexpr uint32_t HIGHEST_PIPE_BIT = 11;
@@ -78,12 +80,37 @@ BlitHelper::BlitHelper(GraphicContext& graphics, CommandScheduler& scheduler)
 	    m_graphics.device.createPipelineLayout(&layout_info, nullptr, &m_htile_pipeline_layout),
 	    "create HTile clear pipeline layout");
 	m_htile_shader = CompileSPV(GPU_HTILE_CLEAR_SPV, m_graphics.device);
+
+	std::array<vk::DescriptorSetLayoutBinding, 2> write_bindings {};
+	write_bindings[0].binding         = 0;
+	write_bindings[0].descriptorType  = vk::DescriptorType::eStorageBuffer;
+	write_bindings[0].descriptorCount = 1;
+	write_bindings[0].stageFlags      = vk::ShaderStageFlagBits::eCompute;
+	write_bindings[1]                 = write_bindings[0];
+	write_bindings[1].binding         = 1;
+	write_bindings[1].descriptorType  = vk::DescriptorType::eSampledImage;
+	descriptor_info.bindingCount      = static_cast<uint32_t>(write_bindings.size());
+	descriptor_info.pBindings         = write_bindings.data();
+	RequireVulkanSuccess(m_graphics.device.createDescriptorSetLayout(
+	                         &descriptor_info, nullptr, &m_htile_write_descriptor_layout),
+	                     "create HTile write descriptor layout");
+	const vk::PushConstantRange write_push_range {vk::ShaderStageFlagBits::eCompute, 0,
+	                                              sizeof(HtileWritePush)};
+	layout_info.pSetLayouts         = &m_htile_write_descriptor_layout;
+	layout_info.pPushConstantRanges = &write_push_range;
+	RequireVulkanSuccess(m_graphics.device.createPipelineLayout(&layout_info, nullptr,
+	                                                            &m_htile_write_pipeline_layout),
+	                     "create HTile write pipeline layout");
 }
 
 BlitHelper::~BlitHelper() {
 	for (const auto& pipeline: m_pipelines) {
 		m_graphics.device.destroyPipeline(pipeline.handle, nullptr);
 	}
+	m_graphics.device.destroyPipeline(m_htile_expand_pipeline, nullptr);
+	m_graphics.device.destroyPipeline(m_htile_write_pipeline, nullptr);
+	m_graphics.device.destroyPipelineLayout(m_htile_write_pipeline_layout, nullptr);
+	m_graphics.device.destroyDescriptorSetLayout(m_htile_write_descriptor_layout, nullptr);
 	m_graphics.device.destroyShaderModule(m_htile_shader, nullptr);
 	m_graphics.device.destroyPipelineLayout(m_htile_pipeline_layout, nullptr);
 	m_graphics.device.destroyDescriptorSetLayout(m_htile_descriptor_layout, nullptr);
@@ -317,8 +344,7 @@ void BlitHelper::ClearHtileTiles(Image& depth, uint32_t layer, const HtileSlice&
 		}
 		const HtileClearPush push {
 		    static_cast<uint32_t>((htile.offset - descriptor_offset) / sizeof(uint32_t)),
-		    Common::AlignUp(htile.extent.width, HTILE_BLOCK_EXTENT.width) /
-		        HTILE_BLOCK_EXTENT.width,
+		    Common::AlignUp(htile.extent.width, HTILE_BLOCK_WIDTH) / HTILE_BLOCK_WIDTH,
 		    HtileSliceXor(htile.slice, samples),
 		    aspect == vk::ImageAspectFlagBits::eDepth ? DEPTH_STATE_MASK : STENCIL_STATE_MASK};
 		command.bindPipeline(vk::PipelineBindPoint::eGraphics,
@@ -329,6 +355,88 @@ void BlitHelper::ClearHtileTiles(Image& depth, uint32_t layer, const HtileSlice&
 	}
 	command.endRendering();
 	m_scheduler.GetDynamicState().Invalidate();
+}
+
+void BlitHelper::DispatchHtile(vk::Pipeline& pipeline, std::span<const uint32_t> code,
+                               const HtileSlice& htile, const vk::DescriptorImageInfo* depth,
+                               HtileWritePush push, vk::Extent2D groups) {
+	if (pipeline == nullptr) {
+		const auto                    module = CompileSPV(code, m_graphics.device);
+		vk::ComputePipelineCreateInfo create {};
+		create.stage.stage  = vk::ShaderStageFlagBits::eCompute;
+		create.stage.module = module;
+		create.stage.pName  = "main";
+		create.layout       = m_htile_write_pipeline_layout;
+		const auto result =
+		    m_graphics.device.createComputePipelines(nullptr, 1, &create, nullptr, &pipeline);
+		m_graphics.device.destroyShaderModule(module, nullptr);
+		RequireVulkanSuccess(result, "create HTile compute pipeline");
+	}
+	const auto& limits            = m_graphics.GetPhysicalDeviceProperties().limits;
+	const auto  descriptor_offset = Common::AlignDown(
+	    htile.offset, std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4));
+	const auto        command = m_scheduler.Current().Handle();
+	vk::MemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+	                           .dstAccessMask = vk::AccessFlagBits::eShaderRead |
+	                                            vk::AccessFlagBits::eShaderWrite};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &barrier, 0, nullptr,
+	                        0, nullptr);
+
+	const vk::DescriptorBufferInfo        words {htile.buffer, descriptor_offset,
+	                                             htile.offset - descriptor_offset + htile.size};
+	std::array<vk::WriteDescriptorSet, 2> writes {};
+	writes[0].descriptorCount = 1;
+	writes[0].descriptorType  = vk::DescriptorType::eStorageBuffer;
+	writes[0].pBufferInfo     = &words;
+	writes[1].dstBinding      = 1;
+	writes[1].descriptorCount = 1;
+	writes[1].descriptorType  = vk::DescriptorType::eSampledImage;
+	writes[1].pImageInfo      = depth;
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_htile_write_pipeline_layout, 0,
+	                             depth != nullptr ? 2u : 1u, writes.data());
+	push.first_word = static_cast<uint32_t>((htile.offset - descriptor_offset) / sizeof(uint32_t));
+	command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+	command.pushConstants(m_htile_write_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+	                      sizeof(push), &push);
+	command.dispatch(groups.width, groups.height, 1);
+	barrier = {.srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+	           .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+	                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &barrier, 0, nullptr, 0,
+	                        nullptr);
+}
+
+void BlitHelper::WriteHtileRanges(Image& depth, uint32_t layer, const HtileSlice& htile,
+                                  HtileLayout htile_layout) {
+	constexpr uint32_t GROUP_PIXELS = 64;
+	m_scheduler.EndRendering();
+	ImageViewInfo view_info {};
+	view_info.format      = depth.backing.format;
+	view_info.type        = vk::ImageViewType::e2D;
+	view_info.aspect      = vk::ImageAspectFlagBits::eDepth;
+	view_info.base_layer  = layer;
+	view_info.usage       = vk::ImageUsageFlagBits::eSampled;
+	const auto     view   = depth.FindView(view_info);
+	constexpr auto layout = vk::ImageLayout::eDepthStencilReadOnlyOptimal;
+	depth.Transit(layout, vk::AccessFlagBits2::eShaderRead, {}, m_scheduler.Current().Handle());
+	const vk::DescriptorImageInfo image {nullptr, view, layout};
+	DispatchHtile(
+	    m_htile_write_pipeline, GPU_HTILE_FROM_DEPTH_SPV, htile, &image,
+	    {.pitch_blocks = Common::AlignUp(htile.extent.width, HTILE_BLOCK_WIDTH) / HTILE_BLOCK_WIDTH,
+	     .slice_xor    = HtileSliceXor(htile.slice, depth.backing.samples),
+	     .layout       = htile_layout,
+	     .extent       = htile.extent},
+	    {Common::AlignUp(htile.extent.width, GROUP_PIXELS) / GROUP_PIXELS,
+	     Common::AlignUp(htile.extent.height, GROUP_PIXELS) / GROUP_PIXELS});
+}
+
+void BlitHelper::ExpandHtileDepth(const HtileSlice& htile) {
+	constexpr uint64_t GROUP_BYTES = 64 * sizeof(uint32_t);
+	m_scheduler.EndRendering();
+	DispatchHtile(
+	    m_htile_expand_pipeline, GPU_HTILE_EXPAND_DEPTH_SPV, htile, nullptr, {},
+	    {static_cast<uint32_t>(Common::AlignUp(htile.size, GROUP_BYTES) / GROUP_BYTES), 1});
 }
 
 } // namespace Libs::Graphics
