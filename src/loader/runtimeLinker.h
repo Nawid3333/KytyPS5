@@ -196,6 +196,8 @@ uint64_t CalcFlexibleMemorySize(const Elf64_Phdr* phdr, uint16_t phnum);
 
 [[noreturn]] void ReportUnhandledHostException(const Common::HostException::ExceptionInfo& info);
 
+std::string NameImport(Program* program, uint64_t slot);
+
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 bool TestMainEntryUsesGuestStack();
 bool TestModuleRelocationUsesWritableHostMapping();

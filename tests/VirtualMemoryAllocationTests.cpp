@@ -6562,6 +6562,45 @@ void TestGuestCallDecoding() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+void TestImportNames() {
+	using namespace Loader;
+	const char*           test      = "ImportNames";
+	constexpr uint64_t    base      = 0x900000000;
+	constexpr char        strings[] = "\0AAAAAAAAAAA#L#M\0BBBBBBBBBBB#L#M";
+	constexpr uint8_t     function  = STB_GLOBAL << 4u | STT_FUNC;
+	Elf64_Sym             symbols[] = {{}, {.st_name = 1, .st_info = function}, {.st_name = 17, .st_info = function}};
+	Elf64_Rela            calls[]   = {{0x10, 1ull << 32u | R_X86_64_JUMP_SLOT, 0},
+	                                   {0x18, 2ull << 32u | R_X86_64_JUMP_SLOT, 0}};
+	Elf64_Rela            data[]    = {{0x20, R_X86_64_RELATIVE, 0}, {0x30, R_X86_64_DTPMOD64, 0}};
+	Loader::RuntimeLinker linker;
+	linker.Symbols()->Add({"AAAAAAAAAAA", "libSceTest", "libSceTest", Loader::SymbolType::Func},
+	                      0x1234, "Test::Known");
+	Loader::Program program;
+	program.rt                                  = &linker;
+	program.base_vaddr                          = base;
+	program.file_name                           = "eboot.bin";
+	program.dynamic_info                        = std::make_unique<Loader::DynamicInfo>();
+	program.dynamic_info->str_table             = const_cast<char*>(strings);
+	program.dynamic_info->symbol_table          = symbols;
+	program.dynamic_info->jmprela_table         = calls;
+	program.dynamic_info->jmprela_table_size    = sizeof(calls);
+	program.dynamic_info->rela_table            = data;
+	program.dynamic_info->rela_table_total_size = sizeof(data);
+	program.dynamic_info->import_libs           = {{"L", "libSceTest"}};
+	program.dynamic_info->import_modules        = {{"M", "libSceTest"}};
+	Check(test, Loader::NameImport(&program, base + 0x10) == "Test::Known",
+	      "an import slot did not give its function's name");
+	Check(test, Loader::NameImport(&program, base + 0x18) == "BBBBBBBBBBB[Test][Test][Func] (missing)",
+	      "an import without a function was not named as missing");
+	Check(test,
+	      Loader::NameImport(&program, base + 0x20).empty() &&
+	          Loader::NameImport(&program, base + 0x28).empty() &&
+	          Loader::NameImport(&program, base + 0x30).empty() &&
+	          Loader::NameImport(nullptr, base + 0x10).empty(),
+	      "a slot that is no import got a name");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestFaultReportReachesTheLogFile() {
 	const char* test      = "FaultReportReachesTheLogFile";
 	const auto  log_path  = FaultReportLogPath("kyty_fault_report_");
@@ -6817,6 +6856,7 @@ int main(int argc, char** argv) {
 	RunTest(TestGuestTlsGetAddrUsesPerThreadBlocks);
 	RunTest(TestFaultReportReachesTheLogFile);
 	RunTest(TestGuestCallDecoding);
+	RunTest(TestImportNames);
 	// Memory callbacks remain registered for the rest of the process.
 	RunTest(TestAsanShadowLifetimeAcrossRangeEdits);
 	RunTest(TestAsanAliasedPhysicalRelease);

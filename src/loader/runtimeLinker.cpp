@@ -1523,7 +1523,7 @@ void RuntimeLinker::StackTrace(uint64_t frame_ptr, uint64_t stack_ptr) {
 	}
 }
 
-static std::string NameImport(Program* program, uint64_t slot) {
+std::string NameImport(Program* program, uint64_t slot) {
 	std::string name;
 	if (program == nullptr || program->dynamic_info == nullptr) {
 		return name;
