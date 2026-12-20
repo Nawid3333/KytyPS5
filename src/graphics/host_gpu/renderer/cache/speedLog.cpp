@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <fmt/format.h>
 #include <mutex>
@@ -31,6 +32,11 @@ constexpr uint64_t SAMPLE_LIMIT    = 32 * 1024 * 1024;
 constexpr size_t   MAX_TEXTURES    = 4096;
 constexpr size_t   SHOWN_TEXTURES  = 6;
 constexpr size_t   SHOWN_WAITS     = 6;
+constexpr size_t   SHOWN_FAULTS    = 8;
+constexpr uint32_t FAULT_REGION_SHIFT = 20;
+constexpr uint32_t FAULT_PAGE_SHIFT   = 12;
+constexpr size_t   FAULT_REGIONS      = 4096;
+constexpr size_t   FAULT_PROBES       = 16;
 
 struct Texture {
 	uint64_t     address = 0;
@@ -67,6 +73,67 @@ struct Wait {
 };
 
 std::array<Wait, WAIT_CAUSES> g_waits;
+
+struct FaultRegion {
+	std::atomic<uint64_t>                region {0};
+	std::atomic<uint32_t>                writes {0};
+	std::atomic<uint32_t>                reads {0};
+	std::array<std::atomic<uint64_t>, 4> pages {};
+};
+
+std::array<FaultRegion, FAULT_REGIONS> g_fault_regions;
+std::atomic<uint64_t>                  g_faults_elsewhere {0};
+std::atomic<uint64_t>                  g_write_faults {0};
+std::atomic<uint64_t>                  g_write_fault_ns {0};
+std::atomic<uint64_t>                  g_write_faults_next_page {0};
+std::atomic<uint64_t>                  g_read_fault_ns {0};
+thread_local uint64_t                  g_last_fault_page = 0;
+
+std::string TakeFaults(double seconds) {
+	struct Shown {
+		uint64_t region = 0;
+		uint32_t writes = 0;
+		uint32_t reads  = 0;
+		int      pages  = 0;
+	};
+	std::vector<Shown> shown;
+	uint64_t           regions = 0;
+	for (auto& slot: g_fault_regions) {
+		Shown taken {slot.region.load(), slot.writes.exchange(0), slot.reads.exchange(0)};
+		for (auto& pages: slot.pages) {
+			taken.pages += std::popcount(pages.exchange(0));
+		}
+		slot.region.store(0);
+		if (taken.writes + taken.reads != 0) {
+			shown.push_back(taken);
+			regions++;
+		}
+	}
+	const auto elsewhere = g_faults_elsewhere.exchange(0);
+	const auto writes    = g_write_faults.exchange(0);
+	const auto next_page = g_write_faults_next_page.exchange(0);
+	const auto write_ms  = static_cast<double>(g_write_fault_ns.exchange(0)) * 1e-6 / seconds;
+	const auto read_ms   = static_cast<double>(g_read_fault_ns.exchange(0)) * 1e-6 / seconds;
+	if (shown.empty()) {
+		return {};
+	}
+	std::ranges::sort(shown, std::greater {}, [](const Shown& s) { return s.writes + s.reads; });
+	shown.resize(std::min(shown.size(), SHOWN_FAULTS));
+	std::string text = fmt::format(
+	    "[SPEED]   memory faults, per second: writes take {:.1f} ms, reads {:.1f} ms, {:.0f}% of the writes "
+	    "follow the thread's previous page; in {} regions of 1 MB: ",
+	    write_ms, read_ms,
+	    writes == 0 ? 0.0 : 100.0 * static_cast<double>(next_page) / static_cast<double>(writes), regions);
+	for (size_t i = 0; i < shown.size(); i++) {
+		const auto& s = shown[i];
+		text += fmt::format("{}0x{:x} {:.0f} writes {:.0f} reads ({} pages)", i == 0 ? "" : ", ",
+		                    s.region << FAULT_REGION_SHIFT, s.writes / seconds, s.reads / seconds, s.pages);
+	}
+	if (elsewhere != 0) {
+		text += fmt::format(", not listed {:.0f}", static_cast<double>(elsewhere) / seconds);
+	}
+	return text + "\n";
+}
 
 std::string WaitName(uint32_t cause) {
 	switch (cause) {
@@ -197,6 +264,34 @@ void GpuWait(uint64_t nanoseconds) {
 	wait.nanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
 }
 
+void MemoryFault(uint64_t address, bool write, uint64_t nanoseconds) {
+	if (write) {
+		const auto fault_page = address >> FAULT_PAGE_SHIFT;
+		const auto previous   = std::exchange(g_last_fault_page, fault_page);
+		g_write_faults.fetch_add(1, std::memory_order_relaxed);
+		g_write_fault_ns.fetch_add(nanoseconds, std::memory_order_relaxed);
+		if (fault_page == previous + 1) {
+			g_write_faults_next_page.fetch_add(1, std::memory_order_relaxed);
+		}
+	} else {
+		g_read_fault_ns.fetch_add(nanoseconds, std::memory_order_relaxed);
+	}
+	const auto region = address >> FAULT_REGION_SHIFT;
+	for (size_t probe = 0; probe < FAULT_PROBES; probe++) {
+		auto&    slot  = g_fault_regions[(region + probe) % FAULT_REGIONS];
+		uint64_t owner = 0;
+		if (!slot.region.compare_exchange_strong(owner, region, std::memory_order_relaxed) &&
+		    owner != region) {
+			continue;
+		}
+		const auto page = (address >> FAULT_PAGE_SHIFT) & 0xffu;
+		(write ? slot.writes : slot.reads).fetch_add(1, std::memory_order_relaxed);
+		slot.pages[page / 64].fetch_or(uint64_t {1} << (page % 64), std::memory_order_relaxed);
+		return;
+	}
+	g_faults_elsewhere.fetch_add(1, std::memory_order_relaxed);
+}
+
 void TextureUpload(const ImageInfo& info, const Upload& upload) {
 	auto&            state = GetState();
 	std::scoped_lock lock(state.mutex);
@@ -264,6 +359,7 @@ void Flip() {
         rate(Counter::BufferDownloadBytes) * MB, rate(Counter::GpuFaults));
 
 	text += TakeWaits(seconds);
+	text += TakeFaults(seconds);
 
 	std::vector<Texture*> shown;
 	for (auto& [key, texture]: state.textures) {

@@ -6924,6 +6924,10 @@ public:
     Common::DebugCounters::SetEnabled(true);
     Libs::Graphics::SpeedLog::Flip();
     Libs::Graphics::SpeedLog::GpuWait(5'000'000);
+    for (uint64_t i = 0; i < 3000; i++) {
+      Libs::Graphics::SpeedLog::MemoryFault(0x1464710000u + (i % 5) * 0x1000u, true, 9000);
+      Libs::Graphics::SpeedLog::MemoryFault(0x2000000000u + i * 0x1000u, i % 2 == 0, 4000);
+    }
     {
       const Libs::Graphics::SpeedLog::WaitScope packet(Libs::Graphics::Pm4::IT_DRAW_INDEX_INDIRECT_MULTI);
       Libs::Graphics::SpeedLog::GpuWait(20'000'000);
