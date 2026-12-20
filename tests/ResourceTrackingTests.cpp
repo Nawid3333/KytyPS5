@@ -650,6 +650,30 @@ void TestBoundedImageViewEligibility() {
             snapshot.images[1].dwords == decltype(snapshot.images[1].dwords) {} &&
             specialization.images[1].dimension == specialization.images[0].dimension,
         "selected descriptor the instruction cannot read was not bound as an empty texture");
+
+  std::vector<uint32_t> faces;
+  for (auto type : {Type::kColor2DArray, Type::kCube}) {
+    DescriptorSource source;
+    source.dword_count = 8u;
+    const auto value = descriptor(0x30u, type);
+    for (uint32_t word = 0; word < value.size(); ++word) source.dwords[word] = Value(value[word]);
+    faces.push_back(static_cast<uint32_t>(plan.descriptor_sources.size()));
+    plan.descriptor_sources.push_back(source);
+  }
+  plan.descriptor_sources[image_source].indirect_descriptor->sources = std::move(faces);
+  CompileSrtWalker(plan);
+  plan.info.images[0].dimension = Decoder::ImageDimension::Dim2DArray;
+  for (const bool cube : {true, false}) {
+    plan.info.images[0].cube = cube;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+              snapshot.images.size() == 2u &&
+              snapshot.images[1].dwords == descriptor(0x30u, Type::kCube) &&
+              snapshot.images[0].dwords ==
+                  (cube ? decltype(snapshot.images[0].dwords) {}
+                        : descriptor(0x30u, Type::kColor2DArray)),
+          cube ? "2D array entry of a table read as cubes was not bound as an empty texture"
+               : "cube and 2D array entries of a table read as arrays changed");
+  }
 }
 
 void TestExactUnfilteredImageCandidates() {

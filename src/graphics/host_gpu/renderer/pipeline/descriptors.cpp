@@ -666,6 +666,19 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	if (desc.info.data.size != 0 && !m_context.IsAnyMapped(address, desc.info.data.size)) {
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
+	constexpr uint64_t MaxPartlyMappedTexture = uint64_t {256} << 20u;
+	if (desc.info.data.size > MaxPartlyMappedTexture &&
+	    !m_context.IsMapped(address, desc.info.data.size)) {
+		static std::atomic<uint32_t> lab_stray {0};
+		if (lab_stray.fetch_add(1) < 64u) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[TABLE] texture larger than its mapped memory reads 0: address=0x{:x} size=0x{:x} "
+			    "{}x{}x{} levels={} layers={} format={} tile={}\n",
+			    address, desc.info.data.size, width, height, depth, levels, image_layers,
+			    static_cast<uint32_t>(format), static_cast<uint32_t>(tile)));
+		}
+		return {.layout = vk::ImageLayout::eGeneral};
+	}
 	const auto alignment = desc.info.DataAlignment();
 	EXIT_NOT_IMPLEMENTED(desc.info.data.size == 0 || alignment == 0 ||
 	                     (address & (static_cast<uint64_t>(alignment) - 1u)) != 0);

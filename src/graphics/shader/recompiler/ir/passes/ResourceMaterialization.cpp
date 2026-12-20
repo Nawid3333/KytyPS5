@@ -1242,8 +1242,20 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		if (resource_count < 2u || exemplar == ImageResource::NoIndirectImage) {
 			return SpecializationFail("indirect image specialization has no typed candidate");
 		}
-		const auto& image_class = specialization.images[exemplar];
 		const auto& base = program.info.images[root_index];
+		bool only_cubes = false;
+		if (base.cube && base.resource_class != ImageResourceClass::Storage) {
+			for (uint32_t resource = 0; resource < specialization.images.size(); resource++) {
+				if (specialization.images[resource].indirect_root == root_index &&
+				    specialization.images[resource].cube &&
+				    !NullImageDescriptor(snapshot.images[resource])) {
+					exemplar   = resource;
+					only_cubes = true;
+					break;
+				}
+			}
+		}
+		const auto& image_class = specialization.images[exemplar];
 		const bool storage_swizzle = base.unfiltered_access_only &&
 		    base.resource_class == ImageResourceClass::Storage;
 		const auto is_2d = [](Decoder::ImageDimension dimension) {
@@ -1299,7 +1311,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			const bool prefix_coordinates =
 			    leading_coordinates && leading(image.dimension, snapshot.images[candidate]);
 			const bool readable = same_coordinates ||
-			                      (is_2d(image.dimension) && is_2d(image_class.dimension)) ||
+			                      (!only_cubes && is_2d(image.dimension) && is_2d(image_class.dimension)) ||
 			                      unfiltered_coordinates || prefix_coordinates;
 			if (!readable && image_class.dimension == base.dimension) {
 				BindTableEntryAsNull(base.first_use_pc, candidate, snapshot.images[candidate],
