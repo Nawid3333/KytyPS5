@@ -10283,7 +10283,6 @@ public:
         desc.type = BindingType::DepthTarget;
         desc.info.metadata.kind = ImageMetadataKind::Htile;
         desc.info.metadata.range = {cascade_htile_address + first_slice * 0x200u, slices * 0x200u};
-        desc.info.htile_initial_clear = false;
         desc.view_info.type = vk::ImageViewType::e2D;
         desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
         desc.view_info.layer_count = 1;
