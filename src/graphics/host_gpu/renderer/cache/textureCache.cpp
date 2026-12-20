@@ -30,6 +30,7 @@
 #include <mutex>
 #include <span>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
@@ -2315,6 +2316,15 @@ void TextureCache::RefreshHtile(uint64_t address, uint64_t size) {
 		                                drawn.slice},
 		                               drawn.layout);
 		m_buffer_cache.MarkHtileRanges(words, drawn.size);
+		static std::unordered_set<uint64_t> logged;
+		if (logged.size() < 64u && logged.insert(words).second) {
+			constexpr std::array<const char*, 3> LAYOUTS {"depth only", "depth and stencil, base = lowest depth",
+			                                              "depth and stencil, base = highest depth"};
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[HTILE] depth ranges written for a compute shader: words=0x{:x} {}x{} slice={} layout={}\n",
+			    words, image.info.extent.width, image.info.extent.height, drawn.slice,
+			    LAYOUTS[static_cast<size_t>(drawn.layout)]));
+		}
 	}
 }
 
