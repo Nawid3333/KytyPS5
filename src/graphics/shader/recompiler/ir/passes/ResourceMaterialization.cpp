@@ -12,6 +12,7 @@
 #include <mutex>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <fmt/format.h>
@@ -639,6 +640,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		}
 		return ordinal;
 	};
+	ImageHeapView counted_view;
 	const auto use_heap = [&](uint64_t base, uint64_t size, uint64_t step, uint64_t first,
 	                          uint64_t count) {
 		if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
@@ -649,6 +651,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			    image.mip_mode == ImageMipMode::Dynamic ||
 			    !runtime.image_heap->Acquire({base, size, step, first, count, &image}, view) ||
 			    (counted_heap && (view.needs_conversion || view.slot_count < size / 4u))) {
+				counted_view = view;
 				return false;
 			}
 			snapshot.specialization_reads.emplace_back(base, size);
@@ -721,11 +724,20 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				if (!WalkedValue(program, indirect.heap_count, rows)) return false;
 				descriptors[resource_index] = {.dword_count = dword_count};
 				const auto heap_size        = uint64_t {rows} * indirect.table_stride;
-				if (rows >= indirect.key_count.U32() && rows <= MaxIndirectDescriptorProbes &&
+				const bool used = rows >= indirect.key_count.U32() && rows <= MaxIndirectDescriptorProbes &&
 				    indirect.heap_offset + heap_size <= UINT32_MAX &&
 				    use_heap(table_base + indirect.heap_offset + (indirect.table_immediate & ~3u),
-				             heap_size, indirect.table_stride, 0u, rows))
-					return true;
+				             heap_size, indirect.table_stride, 0u, rows);
+				static std::atomic<uint32_t> heap_uses {0}, list_uses {0};
+				const auto uses = ++(used ? heap_uses : list_uses);
+				if (std::has_single_bit(uses)) {
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "[TABLE] descending table read through the {}, {} times: rows={} keys={} slots={} "
+					    "conversion={}\n",
+					    used ? "heap" : "list", uses, rows, indirect.key_count.U32(),
+					    counted_view.slot_count, counted_view.needs_conversion));
+				}
+				if (used) return true;
 			}
 		} else if (DecodeBufferDescriptor(table_value, table)) {
 			table_base = table.Base48();
