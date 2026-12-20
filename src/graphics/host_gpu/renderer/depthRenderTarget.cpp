@@ -311,6 +311,13 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 			r.stencil_back = r.stencil_front;
 		}
 	}
+	const auto& htile = r.desc.info.metadata;
+	if (htile.kind == ImageMetadataKind::Htile &&
+	    m_context.IsMapped(htile.range.address, htile.range.size)) {
+		const auto view = ResolveTargetViewInfo(z.depth_view.slice_start, z.depth_view.slice_max);
+		m_context.GetTextureCache().ApplyHtileClears(r.image_id, r.desc, view.base_layer,
+		                                             {r.depth_clear_value, r.stencil_clear_value});
+	}
 	BindRenderTarget(r.image_id);
 }
 

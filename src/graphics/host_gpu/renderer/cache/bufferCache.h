@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -90,6 +91,9 @@ public:
 	// until a GPU write or download.
 	void               MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys);
 	[[nodiscard]] bool IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) const;
+	[[nodiscard]] std::optional<vk::ImageAspectFlags> KnownHtileClears(uint64_t vaddr,
+	                                                                   uint64_t size) const;
+	void               FillHtile(uint64_t vaddr, uint64_t size, uint32_t word);
 	void               ProcessFaultBuffer();
 	// Uploads the CPU-dirty bytes of the queued ranges `mapped` covers behind one barrier pair.
 	void SynchronizeBda(const RangeSet& mapped);
@@ -165,7 +169,7 @@ private:
 	void                    MarkUnsubmittedWrite(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool      ClipToSubmittedWrites(uint64_t vaddr, uint64_t size, uint64_t& start,
 	                                              uint64_t& end);
-	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
+	void               ForgetMetadataChecks(uint64_t vaddr, uint64_t size);
 	void               NoteReadHot(uint64_t vaddr, uint64_t size);
 	void               ConfirmPublish(const std::shared_ptr<PublishBatch>& batch);
 
@@ -183,6 +187,8 @@ private:
 	uint64_t                                           m_unsubmitted_tick = 0;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
+	static constexpr uint32_t                         HTILE_CLEAR_STATES = 4;
+	std::array<RangeSet, HTILE_CLEAR_STATES>          m_htile_clears;
 	MemoryTracker                                     m_memory_tracker;
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;
