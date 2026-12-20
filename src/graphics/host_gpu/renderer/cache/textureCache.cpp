@@ -10,6 +10,7 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -1033,6 +1034,11 @@ void TextureCache::InitializeImage(ImageId id) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
+		SpeedLog::TextureUpload(
+		    image.info,
+		    {.image       = reinterpret_cast<uint64_t>(static_cast<VkImage>(image.backing.image)),
+		     .cpu_written = image.IsCpuDirty(),
+		     .gpu_written = image.IsBufferModified()});
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
@@ -1603,6 +1609,7 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
+	m_buffer_cache.SupersedePublishes(image.info.data.address, image.info.data.size);
 	image.ClearBufferModified();
 	image.RefreshComplete();
 	image.MarkGpuModified();
@@ -1899,6 +1906,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	}
 	ForgetColorMetadataChecks(image.info.data.address, copy_size);
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
+	MarkUnsubmittedWrite(image.info.data.address, copy_size);
 	return true;
 }
 

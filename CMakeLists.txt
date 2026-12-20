@@ -458,6 +458,25 @@ function(configure_macos_guest_address_space target)
 endfunction()
 
 # kyty_emulator and its tests link one compiled copy of the emulator sources.
+file(GLOB_RECURSE shader_store_sources CONFIGURE_DEPENDS
+	"${KYTY_SOURCE_DIR}/*.h"
+	"${KYTY_SOURCE_DIR}/graphics/shader/*.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/*.cpp"
+)
+list(SORT shader_store_sources)
+list(JOIN shader_store_sources "\n" shader_store_source_lines)
+file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/shader_store_sources.txt" CONTENT "${shader_store_source_lines}\n")
+set(shader_store_stamp "${PROJECT_BINARY_DIR}/shaderStoreStamp.h")
+add_custom_command(
+	OUTPUT "${shader_store_stamp}"
+	COMMAND ${CMAKE_COMMAND} "-DLIST=${PROJECT_BINARY_DIR}/shader_store_sources.txt" "-DOUTPUT=${shader_store_stamp}"
+	        -P "${CMAKE_CURRENT_SOURCE_DIR}/shader_store_stamp.cmake"
+	DEPENDS ${shader_store_sources} "${PROJECT_BINARY_DIR}/shader_store_sources.txt"
+	        "${CMAKE_CURRENT_SOURCE_DIR}/shader_store_stamp.cmake"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${shader_store_stamp}")
+
 add_library(kyty_emulator_core OBJECT ${kyty_emulator_src})
 target_link_libraries(kyty_emulator_core PUBLIC ${kyty_emulator_link_libraries})
 target_include_directories(kyty_emulator_core PUBLIC ${inc_headers})
@@ -963,6 +982,10 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --compute-meta-clear-only)
 	add_test(NAME buffer_cache_dirty_gc
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
+	add_test(NAME buffer_cache_hot_publish
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-hot-publish-only)
+	add_test(NAME buffer_cache_detached_download
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-detached-only)
 	add_test(NAME color_render_target_1d
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --rt1d-only)
 
@@ -1033,6 +1056,16 @@ if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
 		add_test(NAME macos_sse4a COMMAND $<TARGET_FILE:macos_sse4a_tests>)
 		set_tests_properties(macos_sse4a PROPERTIES TIMEOUT 15)
 		add_dependencies(kyty_tests macos_sse4a_tests)
+	endif()
+endif()
+
+if(WIN32)
+	add_kyty_full_emulator_test(pthread_priority_tests
+		"${KYTY_TESTS_DIR}/PthreadPriorityTests.cpp")
+	if(BUILD_TESTING)
+		add_test(NAME pthread_priority COMMAND $<TARGET_FILE:pthread_priority_tests>)
+		set_tests_properties(pthread_priority PROPERTIES TIMEOUT 60)
+		add_dependencies(kyty_tests pthread_priority_tests)
 	endif()
 endif()
 

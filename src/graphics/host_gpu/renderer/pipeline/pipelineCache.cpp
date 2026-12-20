@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/fidelityCensus.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -178,6 +179,20 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .ray_query              = graphics.ray_query_enabled};
 }
 
+// Test builds arrive in a new folder each time, so they share one cache folder per user.
+static std::filesystem::path CacheFolder() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (const auto* root = _wgetenv(L"LOCALAPPDATA"); root != nullptr && *root != 0) {
+		return std::filesystem::path(root) / "KytyPS5-test-builds" / "_PipelineCache";
+	}
+#else
+	if (const auto* home = std::getenv("HOME"); home != nullptr && *home != 0) {
+		return std::filesystem::path(home) / ".cache" / "KytyPS5-test-builds" / "_PipelineCache";
+	}
+#endif
+	return "_PipelineCache";
+}
+
 std::filesystem::path ShaderStorePath() {
 	if (KYTY_BUILD != KYTY_BUILD_RELEASE || !Config::ShaderCacheEnabled() ||
 	    Config::GraphicsDebugDumpEnabled()) {
@@ -187,7 +202,7 @@ std::filesystem::path ShaderStorePath() {
 	if (title_id.empty()) {
 		return {};
 	}
-	return std::filesystem::path("_PipelineCache") / (title_id + ".shaders");
+	return CacheFolder() / (title_id + ".shaders");
 }
 
 bool GraphicsPipelineKey::operator==(const GraphicsPipelineKey& other) const {
@@ -253,6 +268,21 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
+	for (uint32_t i = 0; i < program.specialization.buffers.size() && i < program.resources.buffers.size(); ++i) {
+		const auto packed = program.specialization.buffers[i].packed_stride;
+		const auto stride = packed & 0x3fffu;
+		if (stride == 0u || (packed & (1u << 14u)) != 0u ||
+		    ((program.resources.buffers[i].dwords[3] >> 28u) & 3u) != 0u) {
+			continue;
+		}
+		if (std::ranges::any_of(program.resource_plan.memory_info, [&](const auto& memory) {
+			    return memory.kind == ShaderRecompiler::IR::ResourceKind::Buffer && memory.resource == i &&
+			           memory.idxen && memory.offset >= stride;
+		    })) {
+			const Common::FidelityCensus::Scope census(stage, key.hash);
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::StructOffsetPastStride);
+		}
+	}
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
 	auto& module = program.modules.emplace_back(ShaderModule {
@@ -347,6 +377,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	options.back_code       = params.back_code;
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
+	const Common::FidelityCensus::Scope census(ShaderRecompiler::StageName(options.stage),
+	                                           params.hash);
 	ShaderRecompiler::ShaderSource source;
 	if (entry == m_program_cache.end()) {
 		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
@@ -432,7 +464,7 @@ void PipelineCache::InitializeDriverCache() {
 		PipelineCacheLog("Vulkan pipeline cache: disabled (non-Release build)");
 		return;
 	}
-	m_driver_cache_path     = std::filesystem::path("_PipelineCache") / (title_id + ".bin");
+	m_driver_cache_path     = CacheFolder() / (title_id + ".bin");
 	const auto path         = Common::PathToString(m_driver_cache_path);
 	const bool cache_exists = Common::File::IsFileExisting(m_driver_cache_path);
 	if (cache_exists) {
@@ -609,6 +641,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	if (tess_active) {
 		// Guest geometry shaders run as host mesh shaders, which cannot follow tessellation.
 		if ((context.GetShaderStages() & 0x20u) != 0) {
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::DrawDropped);
 			static std::atomic_bool warned = false;
 			if (!warned.exchange(true, std::memory_order_relaxed)) {
 				Log::WriteToConsoleAndLog(
@@ -664,6 +697,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		    mesh.max_vertices > limits.maxMeshOutputVertices ||
 		    mesh.max_primitives > limits.maxMeshOutputPrimitives ||
 		    mesh.lds_size_dwords * sizeof(uint32_t) > limits.maxMeshSharedMemorySize) {
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::DrawDropped);
 			static std::atomic_bool warned = false;
 			if (!warned.exchange(true, std::memory_order_relaxed)) {
 				Log::WriteToConsoleAndLog(fmt::format(
@@ -885,6 +919,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		if (static_params.blend_enable[slot] && alpha_source == ShaderAlphaBlendSource::None &&
 		    ClassifyBlendMapping(bc, colors[i].export_mapping) != BlendMappingSupport::Direct) {
 			static_params.blend_enable[slot] = false;
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::BlendDisabled);
 			static std::atomic_bool warned = false;
 			if (!warned.exchange(true, std::memory_order_relaxed)) {
 				Log::WriteToConsoleAndLog(fmt::format(

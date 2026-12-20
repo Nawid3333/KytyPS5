@@ -1,4 +1,6 @@
+#include "graphics/host_gpu/renderer/deviceLossDiag.h"
 #include "common/assert.h"
+#include "common/fidelityCensus.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
 #include "graphics/guest_gpu/pssr.h"
@@ -59,6 +61,7 @@ bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& req
 		// A render size the upscaler can't take scales linearly.
 		const auto creation = Upscaler::Choose(request, inputs);
 		if (!creation) {
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::PssrLinear);
 			return false;
 		}
 		if (context != m_upscaler_contexts.end()) {

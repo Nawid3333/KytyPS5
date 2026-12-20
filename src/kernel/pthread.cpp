@@ -357,20 +357,20 @@ struct PthreadMutexattrPrivate {
 };
 
 struct PthreadAttrPrivate {
-	uint8_t        reserved[64];
-	KernelCpumask  affinity;
-	size_t         guard_size;
-	void*          stack_addr;
-	size_t         stack_size;
-	bool           stack_user;
-	uint64_t       stack_map_addr;
-	size_t         stack_map_size;
-	int            policy;
-	int            guest_priority;
-	int            inherit_sched;
-	int            solosched;
-	bool           detached;
-	pthread_attr_t p;
+	uint8_t          reserved[64];
+	KernelCpumask    affinity;
+	size_t           guard_size;
+	void*            stack_addr;
+	size_t           stack_size;
+	bool             stack_user;
+	uint64_t         stack_map_addr;
+	size_t           stack_map_size;
+	int              policy;
+	std::atomic<int> guest_priority;
+	int              inherit_sched;
+	int              solosched;
+	bool             detached;
+	pthread_attr_t   p;
 };
 
 struct PthreadGuestData {
@@ -1727,7 +1727,7 @@ int KYTY_SYSV_ABI PthreadMutexDestroy(PthreadMutex* mutex) {
 }
 
 int KYTY_SYSV_ABI PthreadMutexLock(PthreadMutex* mutex) {
-	// PRINT_NAME();
+	Libs::HangReport::NoteCall(g_library, __func__);
 
 	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
 
@@ -1781,7 +1781,7 @@ int KYTY_SYSV_ABI PthreadMutexTrylock(PthreadMutex* mutex) {
 }
 
 int KYTY_SYSV_ABI PthreadMutexTimedlock(PthreadMutex* mutex, KernelUseconds usec) {
-	// PRINT_NAME();
+	Libs::HangReport::NoteCall(g_library, __func__);
 
 	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
 
@@ -2134,7 +2134,7 @@ int KYTY_SYSV_ABI PthreadAttrSetschedparam(PthreadAttr* attr, const KernelSchedP
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	KernelSchedParam pparam {};
-	if (param->sched_priority <= 478) {
+	if (param->sched_priority <= 460) {
 		pparam.sched_priority = +2;
 	} else if (param->sched_priority >= 733) {
 		pparam.sched_priority = -2;
@@ -2540,7 +2540,7 @@ int KYTY_SYSV_ABI PthreadRwlockUnlock(PthreadRwlock* rwlock) {
 }
 
 int KYTY_SYSV_ABI PthreadRwlockWrlock(PthreadRwlock* rwlock) {
-	// PRINT_NAME();
+	Libs::HangReport::NoteCall(g_library, __func__);
 
 	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
 
@@ -2817,7 +2817,7 @@ int KYTY_SYSV_ABI PthreadCondSignalto(PthreadCond* cond, Pthread thread) {
 
 int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
                                        KernelUseconds usec) {
-	// PRINT_NAME();
+	Libs::HangReport::NoteCall(g_library, __func__);
 
 	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
 
@@ -2895,7 +2895,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 
 int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex,
                                           const KernelTimespec* abstime) {
-	// PRINT_NAME();
+	Libs::HangReport::NoteCall(g_library, __func__);
 
 	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
 
@@ -3109,6 +3109,18 @@ int PthreadGetPriorityForKernel(Pthread thread) {
 		return 700;
 	}
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (thread->attr == nullptr) {
+		return 700;
+	}
+	const int guest_priority = thread->attr->guest_priority;
+	if (guest_priority >= 733) {
+		return 767;
+	}
+	if (guest_priority <= 478) {
+		return 256;
+	}
+#else
 	sched_param param {};
 	int         pol = 0;
 
@@ -3122,6 +3134,7 @@ int PthreadGetPriorityForKernel(Pthread thread) {
 	if (param.sched_priority >= +2) {
 		return 256;
 	}
+#endif
 	return 700;
 }
 
@@ -3496,7 +3509,7 @@ int KYTY_SYSV_ABI PthreadSetprio(Pthread thread, int prio) {
 	}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	if (prio <= 478) {
+	if (prio <= 460) {
 		param.sched_priority = +2;
 	} else if (prio >= 733) {
 		param.sched_priority = -2;
@@ -4262,7 +4275,7 @@ int KYTY_SYSV_ABI pthread_condattr_destroy(LibKernel::PthreadCondattr* attr) {
 }
 
 int KYTY_SYSV_ABI pthread_cond_wait(LibKernel::PthreadCond* cond, LibKernel::PthreadMutex* mutex) {
-	// PRINT_NAME();
+	Libs::HangReport::NoteCall(g_library, __func__);
 
 	return POSIX_PTHREAD_CALL(LibKernel::PthreadCondWait(cond, mutex));
 }
@@ -4276,7 +4289,7 @@ int KYTY_SYSV_ABI pthread_cond_timedwait(LibKernel::PthreadCond*          cond,
 }
 
 int KYTY_SYSV_ABI pthread_mutex_lock(LibKernel::PthreadMutex* mutex) {
-	// PRINT_NAME();
+	Libs::HangReport::NoteCall(g_library, __func__);
 
 	return POSIX_PTHREAD_CALL(LibKernel::PthreadMutexLock(mutex));
 }

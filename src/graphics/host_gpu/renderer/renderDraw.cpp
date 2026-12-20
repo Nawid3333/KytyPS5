@@ -1,9 +1,12 @@
 #include "graphics/host_gpu/renderer/renderDraw.h"
 
+#include "graphics/host_gpu/renderer/deviceLossDiag.h"
+
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/fidelityCensus.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -99,6 +102,7 @@ static float ConvertPolygonOffsetConstantFactor(float guest_factor, const HW::Po
 		default:
 			// A fixed-point guest bias cannot be represented exactly by a floating-point host
 			// attachment without VK_EXT_depth_bias_control.
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::DepthBiasApprox);
 			return guest_factor;
 	}
 	return std::ldexp(guest_factor, host_depth_bits + offset.neg_num_db_bits);
@@ -391,6 +395,11 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 	dynamic_state.SetDepthBiasEnabled(depth_bias_enable);
 	if (depth_bias_enable) {
 		// Vulkan has one bias for both faces. Prefer a visible front face when both are enabled.
+		if (use_front && use_back &&
+		    (poly_offset.front_offset != poly_offset.back_offset ||
+		     poly_offset.front_scale != poly_offset.back_scale)) {
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::DepthBiasApprox);
+		}
 		const float guest_constant_factor =
 		    use_front ? poly_offset.front_offset : poly_offset.back_offset;
 		const float constant_factor = ConvertPolygonOffsetConstantFactor(
@@ -874,6 +883,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		if (targets.depth.image_id && targets.depth.desc.info.samples != raster) {
 			targets.depth = {};
 		}
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::AttachmentDropped);
 		static std::atomic_bool logged = false;
 		if (!logged.exchange(true, std::memory_order_relaxed)) {
 			Log::WriteToConsoleAndLog(
@@ -1062,6 +1072,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			            "continuing draw (primitive=%u indexed=%u)\n",
 			            static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed);
 		}
+		if (primitive_restart_enable && draw.indexed) {
+			const Common::FidelityCensus::Scope census(
+			    "MS", state.vertex_info[0].stage.module->info.shader_hash);
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::MeshRestartIgnored);
+		}
 		if (mesh.primitives_per_group == 0) {
 			EXIT("unsupported mesh draw: primitive=%u indexed=%u restart=%u\n",
 			     static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed, primitive_restart_enable);
@@ -1194,6 +1209,12 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
 	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 
+	if (std::any_of(
+	        vertex_stages.begin(), vertex_stages.end(),
+	        [](const auto& stage) { return stage.stage.module->info.has_address_writes; }) ||
+	    (state.ps_active && state.ps_input_info.stage.module->info.has_address_writes)) {
+		m_context.GetBufferCache().SupersedeAllPublishes();
+	}
 	vk::PipelineStageFlags shader_write_stages = {};
 	for (const auto& stage: vertex_stages) {
 		if (HasShaderBufferWrites(stage.stage)) {
@@ -1202,6 +1223,20 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	if (state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage)) {
 		shader_write_stages |= vk::PipelineStageFlagBits::eFragmentShader;
+	}
+	if (state.ps_active && !state.ps_input_info.ps_early_z &&
+	    (state.ps_input_info.ps_z_order & 1u) != 0) {
+		const auto& ps_module = *state.ps_input_info.stage.module;
+		const bool  ps_storage_writes =
+		    HasShaderBufferWrites(state.ps_input_info.stage) ||
+		    std::ranges::any_of(ps_module.info.info.images, [](const auto& image) {
+			    return image.written &&
+			           image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
+		    });
+		if (ps_storage_writes) {
+			const Common::FidelityCensus::Scope census("PS", ps_module.info.shader_hash);
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::LateZStorage);
+		}
 	}
 	if (shader_write_stages) {
 		// As for dispatches, buffer writes wait for earlier accesses to the memory.
@@ -1236,6 +1271,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
+	m_context.GetBufferCache().RecordPendingWrites(
+	    std::ranges::any_of(stages, [](const PreparedBindings* stage) {
+		    return stage->runtime->module->info.has_address_writes;
+	    }));
 
 	if (shader_write_stages) {
 		buffer.EndRendering();
@@ -1254,6 +1293,7 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
                                                    const DrawIndirectArgs&      indirect) {
 	if ((indirect.address != 0 || source == DrawOffsetSource::IndirectArgs) &&
 	    ucfg.GetIndexOffset() != 0) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::IndexOffsetDropped);
 		static std::once_flag warning_once;
 		std::call_once(warning_once, [&] {
 			Log::WriteToConsoleAndLog(fmt::format(
@@ -1425,6 +1465,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	if (rect_list && state.vertex_info[0].buffers_num == 0 &&
 	    state.vertex_info[0].stage.module->info.param_export_mask == 0 &&
 	    state.ps_input_info.input_num != 0) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::RectListSkipped);
 		if (graphics_debug_dump_enabled()) {
 			LOGF("DrawIndexAuto: skipping rect-list draw with no VS param exports and PS inputs: "
 			     "ps_inputs=%u ps=0x%016" PRIx64 " es=0x%016" PRIx64 " gs=0x%016" PRIx64 "\n",

@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -2963,6 +2964,98 @@ public:
     std::printf("[host]    %-32s ok\n", "SchedulerTimeline");
   }
 
+  void CheckSchedulerDetachedSubmission() {
+    constexpr const char *name = "SchedulerDetachedSubmission";
+    EnsureRuntimeContext();
+    CommandScheduler scheduler(Renderer(), m_runtime_context);
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+
+    vk::SemaphoreTypeCreateInfo timeline_type{};
+    timeline_type.sType = vk::StructureType::eSemaphoreTypeCreateInfo;
+    timeline_type.semaphoreType = vk::SemaphoreType::eTimeline;
+    vk::SemaphoreCreateInfo timeline_create{};
+    timeline_create.sType = vk::StructureType::eSemaphoreCreateInfo;
+    timeline_create.pNext = &timeline_type;
+    vk::Semaphore gate = nullptr;
+    Require(name, "gate create",
+            m_runtime_context.device.createSemaphore(&timeline_create, nullptr,
+                                                     &gate) ==
+                    vk::Result::eSuccess &&
+                gate != nullptr,
+            "failed to create the gate timeline semaphore");
+
+    constexpr u32 value = 0x5aa5c33cu;
+    auto source = CreateHostBuffer(
+        name, sizeof(u32),
+        vk::BufferUsageFlagBits::eTransferSrc |
+            vk::BufferUsageFlagBits::eTransferDst,
+        {0});
+    auto destination = CreateHostBuffer(
+        name, sizeof(u32), vk::BufferUsageFlagBits::eTransferDst, {0});
+    scheduler.Current().Handle().fillBuffer(source.buffer, 0, sizeof(u32),
+                                            value);
+    SubmitInfo gated;
+    gated.AddWait(gate, 1);
+    scheduler.Flush(gated);
+    const auto open_tick = scheduler.CurrentTick();
+    const auto open_handle = scheduler.Current().Handle();
+
+    std::binary_semaphore submitting{0};
+    std::atomic<bool> opened{false};
+    std::jthread opener([&] {
+      submitting.acquire();
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      opened = true;
+      vk::SemaphoreSignalInfo signal_info{};
+      signal_info.sType = vk::StructureType::eSemaphoreSignalInfo;
+      signal_info.semaphore = gate;
+      signal_info.value = 1;
+      RequireVk(name, "gate signal",
+                m_runtime_context.device.signalSemaphore(&signal_info),
+                "vkSignalSemaphore");
+    });
+    const auto command = scheduler.BeginDetached();
+    vk::MemoryBarrier before{};
+    before.sType = vk::StructureType::eMemoryBarrier;
+    before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+    before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+    command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                            vk::PipelineStageFlagBits::eTransfer, {}, 1,
+                            &before, 0, nullptr, 0, nullptr);
+    const vk::BufferCopy copy{0, 0, sizeof(u32)};
+    command.copyBuffer(source.buffer, destination.buffer, 1, &copy);
+    vk::MemoryBarrier after{};
+    after.sType = vk::StructureType::eMemoryBarrier;
+    after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+    after.dstAccessMask = vk::AccessFlagBits::eHostRead;
+    command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                            vk::PipelineStageFlagBits::eHost, {}, 1, &after,
+                            0, nullptr, 0, nullptr);
+    submitting.release();
+    scheduler.SubmitDetached();
+    const bool waited_for_gate = opened.load();
+    opener.join();
+    Require(name, "runs behind submitted work",
+            waited_for_gate && ReadBuffer(name, destination, 1)[0] == value,
+            "the detached copy completed before earlier submitted work");
+    Require(name, "open command buffer",
+            scheduler.CurrentTick() == open_tick &&
+                scheduler.Current().Handle() == open_handle,
+            "the detached submission flushed or replaced the recording");
+    Require(name, "command buffer reuse", scheduler.BeginDetached() == command,
+            "a second detached submission in one tick took another command buffer");
+    scheduler.SubmitDetached();
+    scheduler.Finish();
+    m_runtime_context.device.destroySemaphore(gate, nullptr);
+    DestroyBuffer(&source);
+    DestroyBuffer(&destination);
+    scheduler.Shutdown();
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
   void CheckGpuMappedRangeLifecycle() {
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
@@ -5436,6 +5529,331 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
+  void CheckBufferCacheReadHotPublish() {
+    constexpr const char *name = "BufferCacheReadHotPublish";
+    constexpr uintptr_t base = 0x000000020a000000ull;
+    constexpr uint64_t allocation_size = 0x800000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint64_t hot_offset = 0x10000;
+    constexpr uint64_t cold_offset = 0x80000;
+    constexpr uint32_t stale = 0x0badf00du;
+    constexpr uint32_t color_metadata_keys = 1u;
+
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "read-hot direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "read-hot fixed direct-memory mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    std::memcpy(memory + hot_offset, &stale, sizeof(stale));
+    std::memcpy(memory + cold_offset, &stale, sizeof(stale));
+
+    {
+      auto &cache = context.GetBufferCache();
+      context.MapMemory(base, allocation_size);
+      const auto GpuWrite = [&](uint64_t offset, uint32_t value) {
+        (void)cache.ObtainBuffer(base + offset, sizeof(uint32_t), true, false);
+        cache.FillBuffer(base + offset, sizeof(uint32_t), value, false);
+      };
+      const auto Backing = [&](uint64_t offset) {
+        uint32_t value = 0;
+        Libs::LibKernel::Memory::TryReadBacking(base + offset, &value,
+                                                sizeof(value));
+        return value;
+      };
+      const auto Clean = [&](uint64_t offset) {
+        return !cache.HasGpuDirtyBytes(base + offset, sizeof(uint32_t)) &&
+               !cache.IsRegionGpuModified(base + offset, sizeof(uint32_t));
+      };
+      const auto Dirty = [&](uint64_t offset) {
+        return cache.HasGpuDirtyBytes(base + offset, sizeof(uint32_t)) &&
+               cache.IsRegionGpuModified(base + offset, sizeof(uint32_t));
+      };
+
+      GpuWrite(hot_offset, 0x11111111u);
+      scheduler.Flush();
+      cache.ReadMemory(base + hot_offset, sizeof(uint32_t));
+      Require(name, "first download",
+              Backing(hot_offset) == 0x11111111u && Clean(hot_offset),
+              "the guest read did not publish the submitted GPU fill");
+
+      GpuWrite(hot_offset, 0x22222222u);
+      GpuWrite(cold_offset, 0x33333333u);
+      cache.MarkColorMetadataChecked(base + hot_offset, sizeof(uint32_t),
+                                     color_metadata_keys);
+      cache.PublishReadHot();
+      scheduler.Finish();
+      Require(name, "hot page publish",
+              Backing(hot_offset) == 0x22222222u && Clean(hot_offset),
+              "PublishReadHot did not write the hot page to backing memory");
+      Require(name, "cold page untouched",
+              Backing(cold_offset) == stale && Dirty(cold_offset),
+              "a page that was never read was published or cleaned");
+      Require(name, "publish forgets color-metadata checks",
+              !cache.IsColorMetadataChecked(base + hot_offset, sizeof(uint32_t),
+                                            color_metadata_keys),
+              "a publish kept a color-metadata check of the bytes it "
+              "published");
+
+      GpuWrite(hot_offset, 0x44444444u);
+      cache.PublishReadHot();
+      GpuWrite(hot_offset, 0x55555555u);
+      scheduler.Finish();
+      Require(name, "superseded publish", Dirty(hot_offset),
+              "a publish superseded by a newer GPU write cleaned the page");
+      cache.ReadMemory(base + hot_offset, sizeof(uint32_t));
+      Require(name, "newest value after supersede",
+              Backing(hot_offset) == 0x55555555u && Clean(hot_offset),
+              "the guest read after a superseded publish missed the newest GPU write");
+
+      cache.ReadMemory(base + cold_offset, sizeof(uint32_t));
+
+      constexpr uint64_t decay_offset = 0x310000;
+      std::memcpy(memory + decay_offset, &stale, sizeof(stale));
+      GpuWrite(decay_offset, 0x10203040u);
+      scheduler.Flush();
+      cache.ReadMemory(base + decay_offset, sizeof(uint32_t));
+      for (int flip = 0; flip != 8; ++flip) {
+        cache.DecayReadHot();
+      }
+      GpuWrite(decay_offset, 0x50607080u);
+      cache.PublishReadHot();
+      scheduler.Finish();
+      Require(name, "hot for eight flips",
+              Backing(decay_offset) == 0x50607080u && Clean(decay_offset),
+              "a page read eight flips ago was not published");
+      cache.DecayReadHot();
+      GpuWrite(decay_offset, 0x91a2b3c4u);
+      cache.PublishReadHot();
+      scheduler.Finish();
+      Require(name, "cold after nine flips",
+              Backing(decay_offset) == 0x50607080u && Dirty(decay_offset),
+              "a page read nine flips ago was still published");
+      cache.ReadMemory(base + decay_offset, sizeof(uint32_t));
+
+      constexpr uint64_t owner_offset = 0x540000;
+      constexpr uint64_t neighbor_offset = owner_offset + 0x1000;
+      (void)cache.ObtainBuffer(base + owner_offset, 0x2000, true, false);
+      cache.FillBuffer(base + owner_offset, 0x2000, 0x2468ace0u, false);
+      scheduler.Flush();
+      cache.ReadMemory(base + owner_offset, sizeof(uint32_t));
+      const auto neighbor_before = Backing(neighbor_offset);
+      GpuWrite(owner_offset, 0x2468ace1u);
+      GpuWrite(neighbor_offset, 0x2468ace1u);
+      cache.PublishReadHot();
+      scheduler.Finish();
+      Require(name, "only the hot page of a buffer",
+              Backing(owner_offset) == 0x2468ace1u && Clean(owner_offset) &&
+                  Backing(neighbor_offset) == neighbor_before &&
+                  Dirty(neighbor_offset),
+              "a publish crossed into a page that was never read");
+      cache.ReadMemory(base + neighbor_offset, sizeof(uint32_t));
+
+      constexpr uint64_t race_offset = 0x780000;
+      constexpr uint32_t cpu_value = 0x0badc0deu;
+      GpuWrite(race_offset, 0x13579bdfu);
+      scheduler.Flush();
+      cache.ReadMemory(base + race_offset, sizeof(uint32_t));
+      GpuWrite(race_offset, 0x2468ace0u);
+      cache.PublishReadHot();
+      cache.ReadMemory(base + race_offset, sizeof(uint32_t), true);
+      std::memcpy(memory + race_offset, &cpu_value, sizeof(cpu_value));
+      scheduler.Finish();
+      Require(name, "cpu write after a queued publish",
+              Backing(race_offset) == cpu_value && Clean(race_offset),
+              "a queued publish overwrote a newer CPU write");
+      constexpr uint64_t budget_offset = 0x314000;
+      constexpr uint64_t budget_stride = 0x20000;
+      constexpr uint64_t budget_size = 0x10000;
+      constexpr uint32_t budget_blocks = 17;
+      constexpr uint64_t last_budget_offset =
+          budget_offset + (budget_blocks - 2) * budget_stride;
+      constexpr uint64_t over_budget_offset =
+          budget_offset + (budget_blocks - 1) * budget_stride;
+      constexpr uint32_t budget_first = 0x71572468u;
+      constexpr uint32_t budget_second = 0xace15715u;
+      const auto GpuFill = [&](uint64_t offset, uint64_t size, uint32_t value) {
+        (void)cache.ObtainBuffer(base + offset, size, true, false);
+        cache.FillBuffer(base + offset, size, value, false);
+      };
+      for (uint32_t block = 0; block != budget_blocks; ++block) {
+        GpuFill(budget_offset + block * budget_stride, budget_size,
+                budget_first);
+        scheduler.Flush();
+        cache.ReadMemory(base + budget_offset + block * budget_stride,
+                         budget_size);
+      }
+      for (uint32_t block = 0; block != budget_blocks; ++block) {
+        GpuFill(budget_offset + block * budget_stride, budget_size,
+                budget_second);
+      }
+      cache.PublishReadHot();
+      scheduler.Finish();
+      Require(name, "publish budget",
+              Backing(last_budget_offset) == budget_second &&
+                  Clean(last_budget_offset) &&
+                  Backing(over_budget_offset) == budget_first &&
+                  Dirty(over_budget_offset),
+              "PublishReadHot ignored the publish budget");
+      cache.PublishReadHot();
+      scheduler.Finish();
+      Require(name, "publish budget remainder",
+              Backing(over_budget_offset) == budget_second &&
+                  Clean(over_budget_offset),
+              "unpublished read-hot ranges were dropped");
+
+      constexpr uint64_t image_offset = 0x600000;
+      constexpr uint64_t image_neighbor_offset = 0x620000;
+      constexpr uint32_t image_first = 0x0a1b2c3du;
+      constexpr uint32_t image_second = 0x4d5e6f70u;
+      for (const auto offset : {image_offset, image_neighbor_offset}) {
+        GpuWrite(offset, image_first);
+        scheduler.Flush();
+        cache.ReadMemory(base + offset, sizeof(uint32_t));
+        Require(name, "image page read-hot setup",
+                Backing(offset) == image_first && Clean(offset),
+                "the image page was not downloaded before queuing a publish");
+        GpuWrite(offset, image_second);
+      }
+      cache.PublishReadHot();
+      auto &texture_cache = context.GetTextureCache();
+      auto image_desc =
+          MakeLinearDesc(base + image_offset, sizeof(uint32_t),
+                         vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                         Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 4, 1);
+      const auto image_write = texture_cache.FindImage(image_desc);
+      texture_cache.MarkGpuWritten(image_write);
+      scheduler.Finish();
+      Require(name, "image write supersedes queued publish",
+              Backing(image_offset) == image_second && Dirty(image_offset),
+              "an image GPU write did not supersede a queued publish");
+      Require(name, "image write keeps other queued publishes",
+              Backing(image_neighbor_offset) == image_second &&
+                  Clean(image_neighbor_offset),
+              "an image GPU write superseded a publish outside its range");
+
+      constexpr std::array<uint64_t, 3> supersede_offsets = {0x700000, 0x720000,
+                                                             0x740000};
+      constexpr uint32_t supersede_first = 0x6e6e6e6eu;
+      constexpr uint32_t supersede_second = 0x7f7f7f7fu;
+      for (const auto offset : supersede_offsets) {
+        GpuWrite(offset, supersede_first);
+        scheduler.Flush();
+        cache.ReadMemory(base + offset, sizeof(uint32_t));
+        Require(name, "global supersede read-hot setup",
+                Backing(offset) == supersede_first && Clean(offset),
+                "a page was not downloaded before queuing a global supersede");
+      }
+      GpuWrite(supersede_offsets[0], supersede_second);
+      GpuWrite(supersede_offsets[1], supersede_second);
+      cache.PublishReadHot();
+      GpuWrite(supersede_offsets[2], supersede_second);
+      cache.PublishReadHot();
+      cache.SupersedeAllPublishes();
+      scheduler.Finish();
+      for (const auto offset : supersede_offsets) {
+        Require(name, "supersede all queued publishes",
+                Backing(offset) == supersede_second && Dirty(offset),
+                "SupersedeAllPublishes missed a queued publish");
+      }
+      constexpr uint64_t refreshed_offset = 0x410000;
+      constexpr uint64_t expired_offset = 0x510000;
+      constexpr uint32_t refreshed_first = 0x1a2b3c4du;
+      constexpr uint32_t refreshed_second = 0x2b3c4d5eu;
+      constexpr uint32_t refreshed_third = 0x3c4d5e6fu;
+      constexpr uint32_t expired_first = 0x4d5e6f70u;
+      constexpr uint32_t expired_second = 0x5e6f7081u;
+      constexpr int refreshed_flips = 4;
+      constexpr int expired_flips = 9;
+      GpuWrite(refreshed_offset, refreshed_first);
+      GpuWrite(expired_offset, expired_first);
+      scheduler.Flush();
+      cache.ReadMemory(base + refreshed_offset, sizeof(uint32_t));
+      cache.ReadMemory(base + expired_offset, sizeof(uint32_t));
+      Require(name, "re-read page setup",
+              Backing(refreshed_offset) == refreshed_first &&
+                  Backing(expired_offset) == expired_first &&
+                  Clean(refreshed_offset) && Clean(expired_offset),
+              "the read-hot pages were not downloaded");
+      for (int flip = 0; flip != refreshed_flips; ++flip) {
+        cache.DecayReadHot();
+      }
+      GpuWrite(refreshed_offset, refreshed_second);
+      scheduler.Flush();
+      cache.ReadMemory(base + refreshed_offset, sizeof(uint32_t));
+      Require(name, "re-read page downloads again",
+              Backing(refreshed_offset) == refreshed_second &&
+                  Clean(refreshed_offset),
+              "the re-read page was not downloaded again");
+      cache.PublishReadHot();
+      scheduler.Finish();
+      for (int flip = refreshed_flips; flip != expired_flips; ++flip) {
+        cache.DecayReadHot();
+      }
+      GpuWrite(refreshed_offset, refreshed_third);
+      GpuWrite(expired_offset, expired_second);
+      cache.PublishReadHot();
+      scheduler.Finish();
+      Require(name, "re-read page stays hot",
+              Backing(refreshed_offset) == refreshed_third &&
+                  Clean(refreshed_offset),
+              "a page re-read four flips ago was dropped from the hot set");
+      Require(name, "page expired after nine flips",
+              Backing(expired_offset) == expired_first && Dirty(expired_offset),
+              "a page read nine flips ago was still published");
+      cache.ReadMemory(base + expired_offset, sizeof(uint32_t));
+
+      constexpr uint64_t publish_offset = 0x2f8000;
+      constexpr uint64_t publish_read_offset = publish_offset + 0x9000;
+      constexpr uint64_t publish_size = 0x10000;
+      constexpr uint32_t publish_first = 0x61524301u;
+      constexpr uint32_t publish_second = 0x72635412u;
+      GpuFill(publish_offset, publish_size, publish_first);
+      scheduler.Flush();
+      cache.ReadMemory(base + publish_offset, publish_size);
+      Require(name, "download supersede setup",
+              Backing(publish_offset) == publish_first && Clean(publish_offset),
+              "the publish pages were not downloaded first");
+      GpuFill(publish_offset, publish_size, publish_second);
+      cache.PublishReadHot();
+      cache.ReadMemory(base + publish_read_offset, sizeof(uint32_t));
+      scheduler.Finish();
+      Require(name, "download supersedes queued publish",
+              Backing(publish_offset) == publish_second && Dirty(publish_offset),
+              "a download dropped the unpublished half of a queued publish");
+      cache.ReadMemory(base + publish_offset, sizeof(uint32_t));
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    context.ShutdownGpu();
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "direct-memory mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "direct-memory allocation release failed");
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
   void CheckBufferCacheDirtyGarbageCollection() {
     constexpr const char *name = "BufferCacheDirtyGarbageCollection";
     constexpr uintptr_t base = 0x0000000200700000ull;
@@ -6510,6 +6928,285 @@ public:
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(
                 direct_offset, allocation_size) == 0,
             "dirty-GC direct-memory allocation release failed");
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  void ShowSpeedLog() {
+    constexpr const char *name = "SpeedLog";
+    constexpr uintptr_t base = 0x0000000208400000ull;
+    constexpr uint64_t size = 0x100000;
+    constexpr uint64_t alignment = 0x10000;
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), size,
+                alignment, 0, &direct_offset) == 0,
+            "direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, size, 0x3, 0x10, direct_offset, alignment) == 0,
+            "fixed direct-memory mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    Libs::Graphics::ImageInfo info{};
+    info.data = {base, size};
+    info.extent = vk::Extent3D{512, 512, 1};
+    info.resources.layers = 1;
+    info.resources.levels = 1;
+    Common::DebugCounters::SetEnabled(true);
+    Libs::Graphics::SpeedLog::Flip();
+    for (uint32_t frame = 0; frame < 101; ++frame) {
+      memory[3 * 0x10000 + frame]++;
+      Libs::Graphics::SpeedLog::TextureUpload(
+          info, {.image = 1, .cpu_written = true, .gpu_written = false});
+      Common::DebugCounters::Add(
+          Common::DebugCounters::Counter::FlipsRequested);
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      Libs::Graphics::SpeedLog::Flip();
+    }
+  }
+
+  void CheckBufferCacheDetachedDownload() {
+    constexpr const char *name = "BufferCacheDetachedDownload";
+    constexpr uintptr_t base = 0x0000000208400000ull;
+    constexpr uint64_t allocation_size = 0x400000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint64_t page = TRACKER_PAGE_SIZE;
+    constexpr uint64_t owner_size = 0x100000;
+    constexpr uint64_t old_offset = 0x10000;
+    constexpr uint64_t front_offset = old_offset - 2 * page;
+    constexpr uint64_t old_neighbour_offset = old_offset + 2 * page;
+    constexpr uint64_t new_neighbour_offset = old_offset + 3 * page;
+    constexpr uint64_t far_offset = old_offset + 0x60000;
+    constexpr uint64_t new_offset = 0xc0000;
+    constexpr uint64_t pending_offset = 0x180000;
+    constexpr uint64_t late_offset = 0x1c0000;
+    constexpr uint64_t join_offset = 0x200000;
+    constexpr uint64_t join_second_offset = join_offset + 0x10000;
+    constexpr uint64_t order_offset = 0x280000;
+    constexpr uint64_t address_offset = 0x300000;
+    constexpr uint64_t image_offset = 0x380000;
+    constexpr uint32_t stale = 0x0badf00du;
+
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "fixed direct-memory mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    for (uint64_t offset = 0; offset < allocation_size; offset += page) {
+      std::memcpy(memory + offset, &stale, sizeof(stale));
+    }
+
+    {
+      auto &cache = context.GetBufferCache();
+      context.MapMemory(base, allocation_size);
+      const auto GpuWrite = [&](uint64_t offset, uint32_t value) {
+        (void)cache.ObtainBuffer(base + offset, sizeof(value), true, false);
+        cache.FillBuffer(base + offset, sizeof(value), value, false);
+      };
+      const auto Backing = [&](uint64_t offset) {
+        uint32_t value = 0;
+        Libs::LibKernel::Memory::TryReadBacking(base + offset, &value,
+                                                sizeof(value));
+        return value;
+      };
+      const auto Owned = [&](uint64_t offset) {
+        return cache.IsRegionGpuModified(base + offset, sizeof(uint32_t)) &&
+               cache.HasGpuDirtyBytes(base + offset, sizeof(uint32_t));
+      };
+      const auto Released = [&](uint64_t offset) {
+        return !cache.IsRegionGpuModified(base + offset, sizeof(uint32_t)) &&
+               !cache.HasGpuDirtyBytes(base + offset, sizeof(uint32_t));
+      };
+
+      (void)cache.FindBuffer(base, owner_size);
+      GpuWrite(old_offset, 0x11111111u);
+      GpuWrite(old_neighbour_offset, 0x22222222u);
+      GpuWrite(far_offset, 0x33333333u);
+      scheduler.Flush();
+      GpuWrite(front_offset, 0x12121212u);
+      GpuWrite(new_neighbour_offset, 0x44444444u);
+      GpuWrite(new_offset, 0x55555555u);
+      const auto open_tick = scheduler.CurrentTick();
+      const auto open_handle = scheduler.Current().Handle();
+      cache.ReadMemory(base + old_offset, sizeof(uint32_t));
+      Require(name, "detached download",
+              Backing(old_offset) == 0x11111111u && Released(old_offset) &&
+                  scheduler.CurrentTick() == open_tick &&
+                  scheduler.Current().Handle() == open_handle,
+              "submitted GPU data was not published without flushing the "
+              "open command buffer");
+      Require(name, "finished neighbour",
+              Backing(old_neighbour_offset) == 0x22222222u &&
+                  Released(old_neighbour_offset),
+              "a finished neighbouring page was not published with the "
+              "download");
+      Require(name, "unsubmitted neighbour",
+              Backing(front_offset) == stale && Owned(front_offset) &&
+                  Backing(new_neighbour_offset) == stale &&
+                  Owned(new_neighbour_offset),
+              "a page written by the open command buffer was published");
+      Require(name, "distant page",
+              Backing(far_offset) == stale && Owned(far_offset),
+              "a page behind an unsubmitted write was published");
+
+      cache.ReadMemory(base + new_offset, sizeof(uint32_t));
+      Require(name, "unsubmitted write",
+              Backing(new_offset) == 0x55555555u && Released(new_offset) &&
+                  scheduler.CurrentTick() == open_tick + 1,
+              "data written by the open command buffer was read without a "
+              "flush");
+      const auto later_tick = scheduler.CurrentTick();
+      cache.ReadMemory(base + new_neighbour_offset, sizeof(uint32_t));
+      cache.ReadMemory(base + far_offset, sizeof(uint32_t));
+      Require(name, "completed writes",
+              Backing(new_neighbour_offset) == 0x44444444u &&
+                  Backing(far_offset) == 0x33333333u &&
+                  Released(new_neighbour_offset) && Released(far_offset) &&
+                  scheduler.CurrentTick() == later_tick,
+              "flushed data was not published by detached downloads");
+
+      GpuWrite(new_offset, 0xbbbbbbbbu);
+      scheduler.Flush();
+      auto &ring = BufferCacheTestAccess::DownloadBuffer(cache);
+      (void)ring.Map(ring.Size());
+      ring.Commit();
+      const auto full_tick = scheduler.CurrentTick();
+      cache.ReadMemory(base + new_offset, sizeof(uint32_t));
+      Require(name, "full download ring",
+              Backing(new_offset) == 0xbbbbbbbbu && Released(new_offset) &&
+                  scheduler.CurrentTick() == full_tick,
+              "a detached download flushed the open command buffer to reuse "
+              "the download ring");
+
+      GpuWrite(pending_offset, 0x66666666u);
+      GpuWrite(pending_offset + page, 0x77777777u);
+      scheduler.Flush();
+      (void)cache.ObtainBuffer(base + pending_offset + page, sizeof(uint32_t),
+                               true, false);
+      const auto pending_tick = scheduler.CurrentTick();
+      cache.ReadMemory(base + pending_offset, sizeof(uint32_t));
+      Require(name, "pending neighbour",
+              Backing(pending_offset) == 0x66666666u &&
+                  scheduler.CurrentTick() == pending_tick &&
+                  Backing(pending_offset + page) == stale &&
+                  Owned(pending_offset + page),
+              "a page bound for writing was published before its command "
+              "was recorded");
+      cache.ReadMemory(base + pending_offset + page, sizeof(uint32_t));
+      Require(name, "pending write",
+              Backing(pending_offset + page) == 0x77777777u &&
+                  scheduler.CurrentTick() == pending_tick + 1,
+              "a range bound for writing was read without a flush");
+      cache.RecordPendingWrites();
+
+      const auto [late_buffer, late_buffer_offset] =
+          cache.ObtainBuffer(base + late_offset, sizeof(uint32_t), true, false);
+      scheduler.Flush();
+      late_buffer->Fill(late_buffer_offset, sizeof(uint32_t), 0xeeeeeeeeu);
+      cache.RecordPendingWrites();
+      const auto late_tick = scheduler.CurrentTick();
+      cache.ReadMemory(base + late_offset, sizeof(uint32_t));
+      Require(name, "write recorded after a submission",
+              Backing(late_offset) == 0xeeeeeeeeu &&
+                  scheduler.CurrentTick() == late_tick + 1,
+              "a write bound before a submission and recorded after it was missed");
+
+      (void)cache.FindBuffer(base + join_offset, BufferCache::CACHING_PAGESIZE);
+      (void)cache.FindBuffer(base + join_second_offset,
+                             BufferCache::CACHING_PAGESIZE);
+      GpuWrite(join_offset, 0x88888888u);
+      GpuWrite(join_second_offset, 0x99999999u);
+      scheduler.Flush();
+      const auto joined = cache.FindBuffer(
+          base + join_offset,
+          join_second_offset - join_offset + BufferCache::CACHING_PAGESIZE);
+      const auto join_tick = scheduler.CurrentTick();
+      cache.ReadMemory(base + join_second_offset, sizeof(uint32_t));
+      Require(name, "joined owner",
+              cache.GetBuffer(joined).IsInBounds(base + join_offset,
+                                                 join_second_offset -
+                                                     join_offset + 4) &&
+                  Backing(join_second_offset) == 0x99999999u &&
+                  scheduler.CurrentTick() == join_tick + 1,
+              "a download read a joined owner before its copy ran");
+      cache.ReadMemory(base + join_offset, sizeof(uint32_t));
+
+      GpuWrite(order_offset, 0xaaaaaaaau);
+      scheduler.Flush();
+      scheduler.DeferPriorityOperation([] {});
+      const auto order_tick = scheduler.CurrentTick();
+      cache.ReadMemory(base + order_offset, sizeof(uint32_t));
+      Require(name, "deferred publication",
+              Backing(order_offset) == 0xaaaaaaaau &&
+                  scheduler.CurrentTick() == order_tick + 1,
+              "a download skipped a publication deferred at the open tick");
+
+      GpuWrite(address_offset, 0xbbbbbbbbu);
+      scheduler.Flush();
+      cache.RecordPendingWrites(true);
+      const auto address_tick = scheduler.CurrentTick();
+      cache.ReadMemory(base + address_offset, sizeof(uint32_t));
+      Require(name, "address writes",
+              Backing(address_offset) == 0xbbbbbbbbu &&
+                  scheduler.CurrentTick() == address_tick + 1,
+              "a download ignored address writes of the open command buffer");
+
+      (void)cache.FindBuffer(base + image_offset, BufferCache::CACHING_PAGESIZE);
+      GpuWrite(image_offset, 0xccccccccu);
+      scheduler.Flush();
+      auto &texture_cache = context.GetTextureCache();
+      auto image_desc = MakeLinearDesc(
+          base + image_offset, sizeof(uint32_t), vk::Format::eR32Uint,
+          Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+          {1, 1, 1}, 1, 4, 1);
+      const auto image = texture_cache.FindImage(image_desc);
+      Require(name, "image clear",
+              image &&
+                  texture_cache.ClearImageFromBuffer(
+                      scheduler.Current(), base + image_offset,
+                      sizeof(uint32_t), 0xddddddddu) &&
+                  texture_cache.GetImage(image).IsGpuModified(),
+              "the image over the owner was not cleared on the GPU");
+      scheduler.Flush();
+      (void)cache.ObtainBuffer(base + image_offset, sizeof(uint32_t), false,
+                               true);
+      const auto image_tick = scheduler.CurrentTick();
+      cache.ReadMemory(base + image_offset, sizeof(uint32_t));
+      Require(name, "image copy",
+              Backing(image_offset) == 0xddddddddu &&
+                  scheduler.CurrentTick() == image_tick + 1,
+              "a download read an owner before its copy from an image ran");
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    context.ShutdownGpu();
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "direct-memory mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "direct-memory allocation release failed");
     std::printf("[host]    %-32s ok\n", name);
   }
 
@@ -33074,7 +33771,7 @@ TestCase Vop1MoveRelSourceRuntimeIndex() {
   using O = ShaderOpcode;
   TestCase test;
   test.name = "Vop1MoveRelSourceRuntimeIndex";
-  test.initial = {0, 5, 31, 40, 44, 0x105};
+  test.initial = {0, 5, 31, 40, 44, 0x102};
   auto &code = test.code;
   AppendVMovLiteral(&code, 0, 0x50000000u);
   for (u32 reg = 12; reg <= 52; reg++) AppendVMovLiteral(&code, reg, 0x51000000u + reg);
@@ -33091,9 +33788,8 @@ TestCase Vop1MoveRelSourceRuntimeIndex() {
   AppendEnd(&code);
   test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_READFIRSTLANE_B32, O::S_MOV_B32,
                   O::V_MOVRELS_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
-  // A full wave needs no entry EXEC compare; each of the six V_MOVRELS compares M0 44 times.
   test.compute_info.threads_num[0] = 64;
-  test.ir_counts = {{" = IEqual32 ", 0}, {" = ULessThan32 ", 6 * 44}};
+  test.ir_counts = {{" = IEqual32 ", 0}, {" = ULessThan32 ", 6 * 6}};
   return test;
 }
 
@@ -59698,6 +60394,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--scheduler-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckSchedulerTimeline();
+    vulkan.CheckSchedulerDetachedSubmission();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--host-image-allocation-only") == 0) {
@@ -60208,6 +60905,21 @@ int main(int argc, char **argv) {
     vulkan.CheckBufferCacheDirtyGarbageCollection();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-hot-publish-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckBufferCacheReadHotPublish();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--speed-log-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.ShowSpeedLog();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-detached-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckBufferCacheDetachedDownload();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--sampler-border-only") == 0) {
     CheckImageSamplerSpecialization();
     VulkanHarness vulkan;
@@ -60250,6 +60962,7 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--readlane-key-guard-only") == 0) {
     VulkanHarness vulkan;
+    RunCase(&vulkan, Vop1MoveRelSourceRuntimeIndex());
     for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
     RunCase(&vulkan, VectorReadlaneSelectsTwoKeysWithinWave());
     return 0;
@@ -60448,6 +61161,7 @@ int main(int argc, char **argv) {
   CheckWave64WholeWaveResults();
   CheckPs5GameExampleImageClearRuntimeShape();
   vulkan.CheckSchedulerTimeline();
+  vulkan.CheckSchedulerDetachedSubmission();
   vulkan.CheckHostImageAllocation();
   vulkan.CheckVideoOutHdr10ToSdr();
   vulkan.CheckDescriptorHeapLargeSet();
@@ -60478,6 +61192,7 @@ int main(int argc, char **argv) {
   vulkan.CheckFaultRecordsOverflow();
   vulkan.CheckLargeSparseImageUpload();
   vulkan.CheckUnifiedTextureCacheFlow();
+  vulkan.CheckBufferCacheReadHotPublish();
   vulkan.CheckUnifiedImageViewCache();
   vulkan.CheckPackedTextureComponents();
   vulkan.CheckCubeFaceStorage();
@@ -60501,6 +61216,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
     vulkan.CheckBufferCacheDirtyGarbageCollection();
+    vulkan.CheckBufferCacheDetachedDownload();
   } else {
     skipped_device_checks = true;
   }
