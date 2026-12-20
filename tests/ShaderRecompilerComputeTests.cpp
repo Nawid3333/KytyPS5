@@ -10311,9 +10311,18 @@ public:
               cascade.image_id == cascade_image && cascade.desc.view_info.base_layer == 2,
               "a second lookup did not start from the guest's layer");
       RenderExecutorTestAccess::ResetBindings(context.GetRenderExecutor());
-      for (const uint32_t owner_layer : {0u, 1u}) {
-        const uint64_t owner_offset = 0x2b30000 + owner_layer * 0x10000;
-        const uint64_t planes_offset = owner_offset + 0x1000;
+      struct PlaneReuse {
+        uint64_t owner_offset;
+        uint32_t owner_layer;
+        uint32_t recycled_layers;
+        BindingType recycled_type;
+      };
+      constexpr uint64_t planes_distance = 0x1000;
+      for (const auto [owner_offset, owner_layer, recycled_layers, recycled_type] :
+           {PlaneReuse{0x2b30000, 0, 2, BindingType::Texture},
+            PlaneReuse{0x2b40000, 1, 2, BindingType::Texture},
+            PlaneReuse{0x2b50000, 1, 1, BindingType::RenderTarget}}) {
+        const uint64_t planes_offset = owner_offset + planes_distance;
         const std::array<uint8_t, 12> guest_stencil{0x11, 0x12, 0x13, 0x14, 0x21, 0x22,
                                                     0x23, 0x24, 0x31, 0x32, 0x33, 0x34};
         std::memcpy(memory + planes_offset, guest_stencil.data(), guest_stencil.size());
@@ -10345,14 +10354,18 @@ public:
         }
         texture_cache.MarkGpuWritten(owner_id);
         auto recycled = MakeLinearDesc(
-            plane_desc.info.stencil.address, 8, vk::Format::eR8Uint,
-            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D, {4, 1, 1}, 2, 1, 1);
+            plane_desc.info.stencil.address, recycled_layers * 4, vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D, {4, 1, 1},
+            recycled_layers, 1, 1);
+        recycled.type = recycled_type;
         const auto recycled_id = texture_cache.FindImage(recycled);
+        texture_cache.UpdateImage(recycled_id);
         Require(name, "texture over a GPU-written stencil plane",
                 ReadCachedTexel(name, context, recycled_id, {}, {4, 1, 1}, 0) ==
                         std::vector<u32>{0x5a5a5a5au} &&
-                    ReadCachedTexel(name, context, recycled_id, {}, {4, 1, 1}, 1) ==
-                        std::vector<u32>{owner_layer == 0 ? 0x24232221u : 0x34333231u},
+                    (recycled_layers == 1 ||
+                     ReadCachedTexel(name, context, recycled_id, {}, {4, 1, 1}, 1) ==
+                         std::vector<u32>{owner_layer == 0 ? 0x24232221u : 0x34333231u}),
                 "the new texture lost the stencil or the guest bytes after it");
       }
 

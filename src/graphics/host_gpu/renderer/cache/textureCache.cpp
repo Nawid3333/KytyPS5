@@ -553,7 +553,6 @@ static bool CanCopyAspectToColor(vk::Format depth, vk::Format color) {
 
 void TextureCache::CopyStencilPlane(ImageId destination_id, ImageId plane_id) {
 	RefreshImage(plane_id);
-	RefreshImage(destination_id);
 	auto& destination = m_slot_images[destination_id];
 	auto& plane       = m_slot_images[plane_id];
 	auto& depth       = m_slot_images[plane.depth_id];
@@ -572,6 +571,8 @@ void TextureCache::CopyStencilPlane(ImageId destination_id, ImageId plane_id) {
 		}
 		read.imageSubresource.baseArrayLayer += plane.stencil_subresources.base_layer;
 	}
+	TrackImage(destination_id);
+	destination.RefreshComplete();
 	depth.Download(reads, linear.buffer, linear.offset, linear.size);
 	destination.Upload(writes, linear.buffer, linear.offset, linear.size);
 	destination.MarkGpuModified();
