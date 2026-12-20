@@ -44,6 +44,17 @@ inline void SwitchPhase(Phase phase) {
 	g_phase_start = now;
 }
 
+// This thread's time in a phase so far; a report in between makes it smaller.
+inline uint64_t PhaseTime(Phase phase) {
+	auto time = g_phase_ns[static_cast<size_t>(phase)].load(std::memory_order_relaxed);
+	if (g_phase == phase) {
+		time += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                  std::chrono::steady_clock::now() - g_phase_start)
+		                                  .count());
+	}
+	return time;
+}
+
 class PhaseScope {
 public:
 	explicit PhaseScope(Phase phase): m_previous(g_phase) {

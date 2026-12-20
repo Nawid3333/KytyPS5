@@ -364,11 +364,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		auto& cached = entry->second;
 		if (cached.skip_dispatch) return nullptr;
 		ShaderModule* module = nullptr;
+		const auto lab_begin = SpeedLog::PhaseTime(SpeedLog::Phase::ShaderResources);
 		if (cached.call_source) {
 			source_changed = cached.RefreshCallSource(runtime);
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
 		} else {
 			module = cached.FindModule<false>(runtime, push_data);
+		}
+		if (const auto lab_end = SpeedLog::PhaseTime(SpeedLog::Phase::ShaderResources);
+		    lab_end > lab_begin) {
+			SpeedLog::ShaderLookup(params.hash, lab_end - lab_begin);
 		}
 		if (module != nullptr) return bind(*module);
 	}

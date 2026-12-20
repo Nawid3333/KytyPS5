@@ -52,6 +52,7 @@ private:
 void GpuWait(uint64_t nanoseconds);
 void MemoryFault(uint64_t address, bool write, uint64_t nanoseconds);
 void TextureUpload(const ImageInfo& info, const Upload& upload);
+void ShaderLookup(uint64_t shader, uint64_t nanoseconds);
 void Flip();
 
 } // namespace Libs::Graphics::SpeedLog
