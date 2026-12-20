@@ -1546,6 +1546,12 @@ std::string RuntimeLinker::DescribeGuestCalls(uint64_t pc, uint64_t stack_ptr) {
 	constexpr int      STACK_WORDS = 2048;
 	constexpr int      STACK_CALLS = 16;
 
+	if (!m_mutex.TryLock()) {
+		return "guest calls: the loader is in use by another thread\n";
+	}
+	Common::LockGuard lock(m_mutex);
+	m_mutex.Unlock();
+
 	const auto is_code = [](uint64_t addr) {
 		return addr >= SYSTEM_RESERVED + CODE_BASE_OFFSET && addr < g_desired_base_addr;
 	};

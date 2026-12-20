@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <semaphore>
 #include <string>
 #include <thread>
@@ -6562,6 +6563,34 @@ void TestGuestCallDecoding() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+std::binary_semaphore g_heap_entered {0};
+std::binary_semaphore g_heap_release {0};
+
+void* KYTY_SYSV_ABI BlockingHeapMalloc(uint64_t /*size*/) {
+	g_heap_entered.release();
+	g_heap_release.acquire();
+	return nullptr;
+}
+
+void TestGuestCallsWhileLoaderIsBusy() {
+	const char*           test = "GuestCallsWhileLoaderIsBusy";
+	Loader::RuntimeLinker linker;
+	int                   unused  = 0;
+	void* const           api[10] = {reinterpret_cast<void*>(BlockingHeapMalloc), &unused};
+	linker.SetApplicationHeapApi(api);
+	std::thread heap([&linker] { linker.ApplicationHeapMalloc(1); });
+	g_heap_entered.acquire();
+	auto       report = std::async(std::launch::async, [&linker] { return linker.DescribeGuestCalls(0, 0); });
+	const bool done   = report.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+	g_heap_release.release();
+	heap.join();
+	Check(test, done && report.get().starts_with("guest calls: the loader is in use"),
+	      "the crash report waited for the loader");
+	Check(test, linker.DescribeGuestCalls(0, 0) == "guest calls on the stack, newest first:\n",
+	      "the loader lock was not free afterwards");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestImportNames() {
 	using namespace Loader;
 	const char*           test      = "ImportNames";
@@ -6857,6 +6886,7 @@ int main(int argc, char** argv) {
 	RunTest(TestFaultReportReachesTheLogFile);
 	RunTest(TestGuestCallDecoding);
 	RunTest(TestImportNames);
+	RunTest(TestGuestCallsWhileLoaderIsBusy);
 	// Memory callbacks remain registered for the rest of the process.
 	RunTest(TestAsanShadowLifetimeAcrossRangeEdits);
 	RunTest(TestAsanAliasedPhysicalRelease);
