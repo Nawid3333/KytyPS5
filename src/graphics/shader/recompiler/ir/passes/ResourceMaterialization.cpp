@@ -1,12 +1,15 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/shaderBindings.h"
 
+#include <set>
+#include <mutex>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -960,10 +963,24 @@ private:
 	uint32_t                                    count = 0;
 };
 
+static void BindTableEntryAsNull(uint32_t pc, uint32_t candidate, DescriptorValue& descriptor,
+                                 const char* reason) {
+	static std::mutex         mutex;
+	static std::set<uint64_t> reported;
+	std::lock_guard           lock(mutex);
+	if (reported.insert((uint64_t {pc} << 32u) | candidate).second) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[TABLE] pc=0x{:08x} entry {} bound as null, {}: {:08x},{:08x},{:08x},{:08x},{:08x},{:08x}\n", pc,
+		    candidate, reason, descriptor.dwords[0], descriptor.dwords[1], descriptor.dwords[2],
+		    descriptor.dwords[3], descriptor.dwords[4], descriptor.dwords[5]));
+	}
+	descriptor.dwords.fill(0u);
+}
+
 static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSnapshot& snapshot,
                                         ResourceSpecialization& specialization) {
 	for (uint32_t i = 0; i < specialization.images.size(); i++) {
-		const auto& descriptor = snapshot.images[i];
+		auto&       descriptor = snapshot.images[i];
 		auto&       image      = specialization.images[i];
 		const auto  base_index = i < program.info.images.size() ? i : image.indirect_root;
 		if (base_index >= program.info.images.size()) {
@@ -973,6 +990,10 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		if (base.resource_class == ImageResourceClass::None ||
 		    (base.atomic && base.resource_class != ImageResourceClass::Storage)) {
 			return SpecializationFail(fmt::format("image resource {} has an invalid class", i));
+		}
+		if (image.indirect_root != ImageResource::NoIndirectImage && !NullImageDescriptor(descriptor) &&
+		    DescriptorDimension(descriptor, base.dimension) == Decoder::ImageDimension::Unknown) {
+			BindTableEntryAsNull(base.first_use_pc, i, descriptor, "no image type");
 		}
 		image.mip_count = ImageMipCount(base, descriptor);
 		// A null T# reads zero; it keeps the dimension and cube its instructions declare.
@@ -1114,16 +1135,26 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			return SpecializationFail("indirect image specialization has an invalid key mapping");
 		}
 		uint32_t exemplar       = ImageResource::NoIndirectImage;
+		uint32_t first_typed    = ImageResource::NoIndirectImage;
 		uint32_t resource_count = 0;
 		for (uint32_t resource = 0; resource < specialization.images.size(); resource++) {
 			if (specialization.images[resource].indirect_root != root_index) {
 				continue;
 			}
 			resource_count++;
+			if (NullImageDescriptor(snapshot.images[resource])) {
+				continue;
+			}
+			if (first_typed == ImageResource::NoIndirectImage) {
+				first_typed = resource;
+			}
 			if (exemplar == ImageResource::NoIndirectImage &&
-			    !NullImageDescriptor(snapshot.images[resource])) {
+			    specialization.images[resource].dimension == program.info.images[root_index].dimension) {
 				exemplar = resource;
 			}
+		}
+		if (exemplar == ImageResource::NoIndirectImage) {
+			exemplar = first_typed;
 		}
 		if (resource_count < 2u || exemplar == ImageResource::NoIndirectImage) {
 			return SpecializationFail("indirect image specialization has no typed candidate");
@@ -1165,13 +1196,16 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			if (image.indirect_root != root_index) {
 				continue;
 			}
-			if (NullImageDescriptor(snapshot.images[candidate])) {
+			const auto use_class = [&] {
 				image.numeric_class     = image_class.numeric_class;
 				image.dimension         = image_class.dimension;
 				image.mip_count         = image_class.mip_count;
 				image.conversion_format = image_class.conversion_format;
 				image.shader_swizzle    = image_class.shader_swizzle;
 				image.cube              = image_class.cube;
+			};
+			if (NullImageDescriptor(snapshot.images[candidate])) {
+				use_class();
 			}
 			const bool same_coordinates = image.dimension == image_class.dimension &&
 			                              image.cube == image_class.cube;
@@ -1181,8 +1215,14 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    is_1d_or_2d(image_class.dimension);
 			const bool prefix_coordinates =
 			    leading_coordinates && leading(image.dimension, snapshot.images[candidate]);
-			if ((!same_coordinates && !(is_2d(image.dimension) && is_2d(image_class.dimension)) &&
-			     !unfiltered_coordinates && !prefix_coordinates) ||
+			const bool readable = same_coordinates ||
+			                      (is_2d(image.dimension) && is_2d(image_class.dimension)) ||
+			                      unfiltered_coordinates || prefix_coordinates;
+			if (!readable && image_class.dimension == base.dimension) {
+				BindTableEntryAsNull(base.first_use_pc, candidate, snapshot.images[candidate],
+				                     "its type does not fit the instruction");
+				use_class();
+			} else if (!readable ||
 			    image.conversion_format != image_class.conversion_format ||
 			    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
 				return SpecializationFail(
