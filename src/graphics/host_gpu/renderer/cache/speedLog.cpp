@@ -3,10 +3,12 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "graphics/guest_gpu/pm4.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <fmt/format.h>
 #include <mutex>
@@ -28,6 +30,7 @@ constexpr uint64_t SAMPLE_BLOCK    = 64 * 1024;
 constexpr uint64_t SAMPLE_LIMIT    = 32 * 1024 * 1024;
 constexpr size_t   MAX_TEXTURES    = 4096;
 constexpr size_t   SHOWN_TEXTURES  = 6;
+constexpr size_t   SHOWN_WAITS     = 6;
 
 struct Texture {
 	uint64_t     address = 0;
@@ -55,6 +58,62 @@ struct State {
 	std::vector<uint64_t>                                        hashes;
 	std::vector<uint8_t>                                         block;
 };
+
+struct Wait {
+	std::atomic<uint64_t> count {0};
+	std::atomic<uint64_t> nanoseconds {0};
+};
+
+std::array<Wait, WAIT_CAUSES> g_waits;
+
+std::string WaitName(uint32_t cause) {
+	switch (cause) {
+		case WAIT_DRAW_COUNT: return "indirect draw count";
+		case WAIT_NO_PACKET: return "outside packets";
+		case WAIT_GUEST_READ: return "read by the game's CPU code";
+		case Pm4::IT_NOP: return "NOP";
+		case Pm4::IT_DISPATCH_DIRECT: return "DISPATCH_DIRECT";
+		case Pm4::IT_DISPATCH_INDIRECT: return "DISPATCH_INDIRECT";
+		case Pm4::IT_DRAW_INDIRECT: return "DRAW_INDIRECT";
+		case Pm4::IT_DRAW_INDEX_INDIRECT: return "DRAW_INDEX_INDIRECT";
+		case Pm4::IT_DRAW_INDIRECT_MULTI: return "DRAW_INDIRECT_MULTI";
+		case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI: return "DRAW_INDEX_INDIRECT_MULTI";
+		case Pm4::IT_DRAW_INDEX_2: return "DRAW_INDEX_2";
+		case Pm4::IT_DRAW_INDEX_AUTO: return "DRAW_INDEX_AUTO";
+		case Pm4::IT_DRAW_INDEX_OFFSET_2: return "DRAW_INDEX_OFFSET_2";
+		case Pm4::IT_WAIT_REG_MEM: return "WAIT_REG_MEM";
+		case Pm4::IT_COPY_DATA: return "COPY_DATA";
+		case Pm4::IT_DMA_DATA: return "DMA_DATA";
+		case Pm4::IT_RELEASE_MEM: return "RELEASE_MEM";
+		case Pm4::IT_INDIRECT_BUFFER: return "INDIRECT_BUFFER";
+		default: return fmt::format("packet 0x{:02x}", cause);
+	}
+}
+
+std::string TakeWaits(double seconds) {
+	struct Shown {
+		uint32_t cause       = 0;
+		uint64_t count       = 0;
+		uint64_t nanoseconds = 0;
+	};
+	std::vector<Shown> shown;
+	for (uint32_t cause = 0; cause < WAIT_CAUSES; cause++) {
+		auto&       wait = g_waits[cause];
+		const Shown taken {cause, wait.count.exchange(0), wait.nanoseconds.exchange(0)};
+		if (taken.count != 0) {
+			shown.push_back(taken);
+		}
+	}
+	std::ranges::sort(shown, std::greater {}, &Shown::nanoseconds);
+	shown.resize(std::min(shown.size(), SHOWN_WAITS));
+	std::string text;
+	for (const auto& wait: shown) {
+		text += fmt::format("{}{} {:.1f} in {:.1f} ms", text.empty() ? "[SPEED]   waits for the GPU by cause, per second: " : ", ",
+		                    WaitName(wait.cause), static_cast<double>(wait.count) / seconds,
+		                    static_cast<double>(wait.nanoseconds) * 1e-6 / seconds);
+	}
+	return text.empty() ? text : text + "\n";
+}
 
 State& GetState() {
 	static auto* state = new State;
@@ -120,6 +179,12 @@ void PrintSlowOptions() {
 
 } // namespace
 
+void GpuWait(uint64_t nanoseconds) {
+	auto& wait = g_waits[g_wait_cause];
+	wait.count.fetch_add(1, std::memory_order_relaxed);
+	wait.nanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
+}
+
 void TextureUpload(const ImageInfo& info, const Upload& upload) {
 	auto&            state = GetState();
 	std::scoped_lock lock(state.mutex);
@@ -181,6 +246,8 @@ void Flip() {
         rate(Counter::PipelineCreateNs) * MS, rate(Counter::TextureUploadBytes) * MB,
         rate(Counter::TextureDownloadBytes) * MB, rate(Counter::BufferUploadBytes) * MB,
         rate(Counter::BufferDownloadBytes) * MB, rate(Counter::GpuFaults));
+
+	text += TakeWaits(seconds);
 
 	std::vector<Texture*> shown;
 	for (auto& [key, texture]: state.textures) {
