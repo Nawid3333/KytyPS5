@@ -240,6 +240,9 @@ private:
 	void PublishStencil(const Image& depth);
 	void CommitGpuWrite(Image& image);
 	// Caller holds m_lock. Volume layer ranges select depth slices.
+	void ClearHtile(ImageId id, const ImageMetadataInfo& metadata, GuestRange words,
+	                uint32_t first_slice, vk::ImageSubresourceRange range,
+	                const vk::ClearDepthStencilValue& clear);
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear);
 	// Caller holds m_lock and ends rendering. Begins rendering `layers` layers of one color mip
