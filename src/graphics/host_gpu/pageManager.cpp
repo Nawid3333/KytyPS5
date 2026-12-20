@@ -1,4 +1,4 @@
-#include "graphics/host_gpu/renderer/cache/speedLog.h"
+#include "graphics/host_gpu/renderer/cache/speedPhase.h"
 #include "graphics/host_gpu/pageManager.h"
 
 #include "common/alignment.h"
