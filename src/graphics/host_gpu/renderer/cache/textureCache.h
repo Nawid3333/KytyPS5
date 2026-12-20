@@ -85,7 +85,8 @@ public:
 	// A fill of HTile memory counts as a clear of every layer here, whatever its value and size.
 	void NoteHtileFill(uint64_t address, uint64_t size, uint32_t value);
 	void ApplyHtileClears(ImageId id, const ImageDesc& desc, uint32_t metadata_base_layer,
-	                      const vk::ClearDepthStencilValue& clear);
+	                      const vk::ClearDepthStencilValue& clear, bool writes_depth);
+	void RefreshHtile(uint64_t address, uint64_t size);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
@@ -97,6 +98,16 @@ public:
 	void RunGarbageCollector();
 
 private:
+	struct DrawnHtile {
+		ImageId                 image;
+		uint32_t                layer = 0;
+		uint32_t                slice = 0;
+		uint64_t                size  = 0;
+		BlitHelper::HtileLayout layout {};
+
+		bool operator==(const DrawnHtile&) const = default;
+	};
+
 	struct OverlapResult {
 		ImageId image;
 		int32_t mip   = -1;
@@ -240,9 +251,10 @@ private:
 	void PublishStencil(const Image& depth);
 	void CommitGpuWrite(Image& image);
 	// Caller holds m_lock. Volume layer ranges select depth slices.
-	void ClearHtile(ImageId id, const ImageMetadataInfo& metadata, GuestRange words,
+	bool ClearHtile(ImageId id, const ImageMetadataInfo& metadata, GuestRange words,
 	                uint32_t first_slice, vk::ImageSubresourceRange range,
 	                const vk::ClearDepthStencilValue& clear);
+	std::map<uint64_t, DrawnHtile> TakeDrawnHtile(uint64_t address, uint64_t size);
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear);
 	// Caller holds m_lock and ends rendering. Begins rendering `layers` layers of one color mip
@@ -280,6 +292,7 @@ private:
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
 	std::map<uint64_t, GuestRange>                    m_htile_ranges;
+	std::map<uint64_t, DrawnHtile>                    m_drawn_htile;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;

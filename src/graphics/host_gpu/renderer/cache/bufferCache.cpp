@@ -900,6 +900,14 @@ void BufferCache::FillHtile(uint64_t vaddr, uint64_t size, uint32_t word) {
 	RecordPendingWrites();
 }
 
+void BufferCache::MarkHtileRanges(uint64_t vaddr, uint64_t size) {
+	m_htile_clears[HTILE_RANGES_STATE].Add(vaddr, size);
+}
+
+bool BufferCache::HoldsHtileRanges(uint64_t vaddr, uint64_t size) const {
+	return m_htile_clears[HTILE_RANGES_STATE].Contains(vaddr, size);
+}
+
 bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionGpuModified(vaddr, size);
 }
