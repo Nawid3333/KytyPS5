@@ -640,8 +640,12 @@ void TestBoundedImageViewEligibility() {
   }
   plan.descriptor_sources[image_source].indirect_descriptor->sources = std::move(selected);
   CompileSrtWalker(plan);
-  Check(!MaterializeResources(plan, runtime, snapshot, specialization),
-        "explicitly selected incompatible descriptor was silently normalized to null");
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            snapshot.images.size() == 2u &&
+            snapshot.images[0].dwords == descriptor(0x30u, Type::kColor2D) &&
+            snapshot.images[1].dwords == decltype(snapshot.images[1].dwords) {} &&
+            specialization.images[1].dimension == specialization.images[0].dimension,
+        "selected descriptor the instruction cannot read was not bound as an empty texture");
 }
 
 void TestExactUnfilteredImageCandidates() {
@@ -687,8 +691,13 @@ void TestExactUnfilteredImageCandidates() {
                              .read_specialization_memory = ReadLinearTestMemory};
     ResourceSnapshot snapshot;
     ResourceSpecialization specialization;
-    Check(MaterializeResources(plan, runtime, snapshot, specialization) == (unfiltered || sample),
-          "mixed 1D/2D candidates violated the all-uses access guard");
+    Check(MaterializeResources(plan, runtime, snapshot, specialization),
+          "a table with 1D and 2D entries was refused");
+    if (!unfiltered && !sample)
+      Check(snapshot.images.size() == 2u && snapshot.images[0].dwords == first &&
+                snapshot.images[1].dwords == decltype(snapshot.images[1].dwords) {} &&
+                specialization.images[1].dimension == Decoder::ImageDimension::Dim2D,
+            "1D entry of a 2D query or atomic was not bound as an empty texture");
     if (sample) {
       // The table's root and its slots of another type read null, as does a zero-swizzle 2D
       // placeholder outside depth comparisons.
@@ -737,8 +746,12 @@ void TestExactUnfilteredImageCandidates() {
               snapshot.images[1].dwords[0] == second[0],
           "mixed-dimension materialization reused a stale descriptor");
     plan.info.images[0].dimension = Decoder::ImageDimension::Dim1D;
-    Check(!MaterializeResources(plan, runtime, snapshot, specialization),
-          "encoded 1D payload was treated as having a second coordinate");
+    Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+              snapshot.images.size() == 2u &&
+              snapshot.images[0].dwords == decltype(snapshot.images[0].dwords) {} &&
+              snapshot.images[1].dwords == second &&
+              specialization.images[0].dimension == Decoder::ImageDimension::Dim1D,
+          "2D entry of a table read with one coordinate was not bound as an empty texture");
     plan.info.images[0].dimension = Decoder::ImageDimension::Dim2D;
     second[1] = uint32_t(F::k11_11_10UInt) << 20u;
     fill();
