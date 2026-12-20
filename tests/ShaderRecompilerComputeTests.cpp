@@ -15461,6 +15461,35 @@ public:
       buffers.FillBuffer(htile_address, htile_bytes, 0, false);
       bind();
       expect("full clear fill", prior_depth, prior_stencil, always, always);
+      if (layers == 1) {
+        // A texel alias takes over the depth image while single tiles still wait for their clear.
+        seed();
+        (void)textures.FindDepthTarget(depth.image_id, [&] {
+          auto desc = depth.desc;
+          desc.info.metadata.clear_word = std::bit_cast<uint32_t>(clear_depth);
+          return desc;
+        }());
+        buffers.CopyBuffer(htile_address, source_address, htile_bytes, false, false);
+        auto alias = depth.desc;
+        alias.type = BindingType::Storage;
+        alias.info.pixel_format = alias.view_info.format = vk::Format::eR32Sfloat;
+        alias.info.metadata = {};
+        alias.info.stencil = {};
+        alias.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+        alias.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        const auto alias_id = textures.FindImage(alias);
+        const auto texels = ReadCachedTexel(name, context, alias_id, {},
+                                            {test.width, test.height, 1});
+        bool same = alias_id != depth.image_id;
+        for (uint32_t y = 0; y < test.height; y++) {
+          for (uint32_t x = 0; x < test.width; x++) {
+            same &= texels[y * test.width + x] == std::bit_cast<uint32_t>(
+                depth_cleared(x, y, 0) ? clear_depth : prior_depth);
+          }
+        }
+        Require(test.name, "storage alias", same,
+                "a storage alias of the depth target lost the pending tile clears");
+      }
 
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
