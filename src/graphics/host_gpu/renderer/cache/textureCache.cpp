@@ -14,8 +14,8 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
-#include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/memory.h"
 
@@ -697,9 +697,10 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	if (cached.info.metadata.kind == ImageMetadataKind::Htile && !info.IsDepth() &&
 	    cached.info.resources == ImageSubresources {} &&
 	    (ImageAspectMask(cached.backing.format) & vk::ImageAspectFlagBits::eDepth)) {
-		ClearHtile(cached_id, cached.info.metadata, cached.info.metadata.range, 0,
-		           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1},
-		           {std::bit_cast<float>(static_cast<uint32_t>(cached.info.metadata.clear_word)), 0});
+		ClearHtile(
+		    cached_id, cached.info.metadata, cached.info.metadata.range, 0,
+		    {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1},
+		    {std::bit_cast<float>(static_cast<uint32_t>(cached.info.metadata.clear_word)), 0});
 	}
 	// The copy below covers only the cached layers and levels; the rest start from guest memory.
 	if (info.resources.levels > cached.info.resources.levels ||
@@ -2064,15 +2065,15 @@ void TextureCache::ApplyHtileClears(ImageId id, const ImageDesc& desc, uint32_t 
 	const auto&      view       = desc.view_info;
 	const auto       slice_size = metadata.range.size / desc.info.resources.layers;
 	std::scoped_lock lock {m_lock};
-	ClearHtile(id, metadata,
-	           {metadata.range.address + slice_size * metadata_base_layer,
-	            slice_size * view.layer_count},
-	           metadata_base_layer,
-	           {view.aspect & (metadata.stencil_compressed
-	                               ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
-	                               : vk::ImageAspectFlags {vk::ImageAspectFlagBits::eDepth}),
-	            0, 1, view.base_layer, view.layer_count},
-	           clear);
+	ClearHtile(
+	    id, metadata,
+	    {metadata.range.address + slice_size * metadata_base_layer, slice_size * view.layer_count},
+	    metadata_base_layer,
+	    {view.aspect & (metadata.stencil_compressed
+	                        ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
+	                        : vk::ImageAspectFlags {vk::ImageAspectFlagBits::eDepth}),
+	     0, 1, view.base_layer, view.layer_count},
+	    clear);
 }
 
 void TextureCache::ClearHtile(ImageId id, const ImageMetadataInfo& metadata, GuestRange words,
