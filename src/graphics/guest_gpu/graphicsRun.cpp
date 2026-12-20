@@ -10,6 +10,7 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -485,6 +486,7 @@ void GuestGpu::ThreadRun(void* data) {
 			{
 				Common::DebugCounters::ScopedTimer busy(
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
+				const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Packets);
 				command();
 			}
 
@@ -499,6 +501,7 @@ void GuestGpu::ThreadRun(void* data) {
 		const bool complete = [&] {
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
+			const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Packets);
 			return gpu->Process(submission);
 		}();
 
@@ -642,6 +645,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			EXIT("unknown op\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32 "\n", offset, packet_header);
 		}
 
+		const SpeedLog::WaitScope wait_scope(opcode);
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			m_renderer.GetBufferCache().EndDrawWindow();
 		}
@@ -835,9 +839,12 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	                     stride_in_bytes < (indexed ? sizeof(vk::DrawIndexedIndirectCommand)
 	                                                : sizeof(vk::DrawIndirectCommand)));
 
-	const auto draw_count = count_addr == nullptr
-	                            ? max_count_or_count
-	                            : std::min(uint32_t {*count_addr}, max_count_or_count);
+	const auto read_count = [count_addr] {
+		const SpeedLog::WaitScope scope(SpeedLog::WAIT_DRAW_COUNT);
+		return uint32_t {*count_addr};
+	};
+	const auto draw_count = count_addr == nullptr ? max_count_or_count
+	                                              : std::min(read_count(), max_count_or_count);
 	if (draw_count == 0) {
 		return;
 	}

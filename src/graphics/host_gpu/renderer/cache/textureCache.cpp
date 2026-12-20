@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/fidelityCensus.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -1038,7 +1039,9 @@ void TextureCache::InitializeImage(ImageId id) {
 		    image.info,
 		    {.image       = reinterpret_cast<uint64_t>(static_cast<VkImage>(image.backing.image)),
 		     .cpu_written = image.IsCpuDirty(),
-		     .gpu_written = image.IsBufferModified()});
+		     .gpu_written = image.IsBufferModified(),
+		     .writer      = image.speed_writer,
+		     .written_bytes = image.speed_written_bytes});
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
@@ -1225,6 +1228,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 }
 
 void TextureCache::RefreshImage(ImageId id) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::TextureUploads);
 	auto& image = m_slot_images[id];
 	if (image.depth_id &&
 	    (m_slot_images[image.depth_id].info.metadata.stencil_compressed ||
@@ -1326,6 +1330,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 }
 
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Textures);
 	ValidateImageDesc(desc);
 	EXIT_IF(desc.info.data.Empty());
 	const auto metadata_base_layer = desc.view_info.base_layer;
@@ -1496,6 +1501,7 @@ ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool e
 }
 
 vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Textures);
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	TouchImage(image);
@@ -1573,9 +1579,18 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 			m_resolve_cache.Invalidate();
 		}
 		if (inserted && image.info.htile_initial_clear) {
+			uint32_t word = 0;
+			if (m_buffer_cache.IsRegionGpuModified(desc.info.metadata.range.address,
+			                                       desc.info.metadata.range.size) ||
+			    (LibKernel::Memory::TryReadBacking(desc.info.metadata.range.address, &word,
+			                                       sizeof(word)) &&
+			     word != 0)) {
+				Common::FidelityCensus::Note(Common::FidelityCensus::Path::HtileSetBeforeDepth);
+			}
 			metadata->second.clear_mask.set();
 		}
 		metadata->second.owner = id;
+		metadata->second.range = desc.info.metadata.range;
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -1989,6 +2004,8 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 		}
 		image.ClearGpuModified();
 		image.MarkBufferModified();
+		image.speed_writer        = SpeedLog::g_writer;
+		image.speed_written_bytes = size;
 	});
 }
 
@@ -2089,6 +2106,30 @@ bool TextureCache::IsMeta(uint64_t address) {
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);
 	return found != m_surface_metas.end();
+}
+
+GuestRange TextureCache::FindHtile(uint64_t address) {
+	std::scoped_lock lock {m_lock};
+	auto             found = m_surface_metas.upper_bound(address);
+	if (found == m_surface_metas.begin()) {
+		return {};
+	}
+	const auto range = std::prev(found)->second.range;
+	return address < range.End() ? range : GuestRange {};
+}
+
+void TextureCache::NoteHtileFill(uint64_t address, uint64_t size, uint32_t value) {
+	const auto htile = FindHtile(address);
+	if (!htile.Valid()) {
+		return;
+	}
+	constexpr uint32_t HTILE_ZMASK = 0xfu;
+	if ((value & HTILE_ZMASK) != 0) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::HtileFillNotClear);
+	}
+	if (address != htile.address || size != htile.size) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::HtilePartFill);
+	}
 }
 
 bool TextureCache::IsMetaCleared(uint64_t address, uint32_t slice) {

@@ -3,11 +3,13 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/fidelityCensus.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -394,7 +396,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
-	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write] {
+	const auto cause = GuestGpu::IsGpuThread() ? SpeedLog::g_wait_cause : SpeedLog::WAIT_GUEST_READ;
+	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, cause] {
+		const SpeedLog::WaitScope scope(cause);
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}
@@ -663,6 +667,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Buffers);
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
 	m_memory_tracker.ForEachUploadRange(
@@ -731,6 +736,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Buffers);
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 
 	if (!is_written && size <= CACHING_PAGESIZE &&
@@ -815,6 +821,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	if (vaddr == 0) {
 		EXIT("BufferCache: invalid fill memory address\n");
 	}
+	m_texture_cache.NoteHtileFill(vaddr, size, value);
 	(void)m_texture_cache.ClearMeta(vaddr);
 	if (!IsRegionGpuModified(vaddr, size)) {
 		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
@@ -841,6 +848,9 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		EXIT("BufferCache: invalid copy range, src=0x%016" PRIx64 " dst=0x%016" PRIx64
 		     " size=0x%016" PRIx64 " src_gds=%d dst_gds=%d\n",
 		     src_vaddr, dst_vaddr, size, static_cast<int>(src_gds), static_cast<int>(dst_gds));
+	}
+	if (dst_memory && m_texture_cache.FindHtile(dst_vaddr).Valid()) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::HtileCopiedOver);
 	}
 	// A copy into whole levels of a GPU-written image lands on its GPU contents, not stale guest
 	// bytes, while no buffer holds the range.

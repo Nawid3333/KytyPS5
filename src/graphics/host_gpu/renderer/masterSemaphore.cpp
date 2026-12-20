@@ -3,7 +3,10 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/deviceLossDiag.h"
+
+#include <chrono>
 
 namespace Libs::Graphics {
 
@@ -39,6 +42,7 @@ void MasterSemaphore::Refresh() {
 }
 
 void MasterSemaphore::Wait(uint64_t tick) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::GpuWait);
 	if (IsFree(tick)) {
 		return;
 	}
@@ -54,7 +58,10 @@ void MasterSemaphore::Wait(uint64_t tick) {
 
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
+	const auto start  = std::chrono::steady_clock::now();
 	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+	SpeedLog::GpuWait(static_cast<uint64_t>(
+	    std::chrono::nanoseconds(std::chrono::steady_clock::now() - start).count()));
 	if (result != vk::Result::eSuccess) {
 		DeviceLossDiag::Report("vkWaitSemaphores", result, KnownGpuTick());
 	}
