@@ -170,7 +170,8 @@ public:
 	static uint8_t* TlsGetAddr(Program* program);
 	static void     PatchGuestCode(uint64_t address, uint64_t size);
 
-	void StackTrace(uint64_t frame_ptr, uint64_t stack_ptr);
+	void        StackTrace(uint64_t frame_ptr, uint64_t stack_ptr);
+	std::string DescribeGuestCalls(uint64_t pc, uint64_t stack_ptr);
 
 private:
 	static void LoadProgramToMemory(Program* program);

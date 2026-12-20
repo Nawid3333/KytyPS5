@@ -9,6 +9,7 @@
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "loader/elf.h"
+#include "loader/guestCalls.h"
 #include "loader/guestInstructionPatcher.h"
 #include "loader/runtimeLinker.h"
 #include "loader/symbolDatabase.h"
@@ -6500,6 +6501,67 @@ std::filesystem::path FaultReportLogPath(const char* prefix) {
 	       (std::string(prefix) + std::to_string(stamp) + ".txt");
 }
 
+bool EverythingReadable(uint64_t /*addr*/, uint64_t /*size*/) {
+	return true;
+}
+
+void TestGuestCallDecoding() {
+	const char* test = "GuestCallDecoding";
+	struct {
+		uint8_t  code[32];
+		uint64_t slot;
+	} image {};
+	const auto base   = reinterpret_cast<uint64_t>(image.code);
+	const auto slot   = reinterpret_cast<uint64_t>(&image.slot);
+	const auto target = base + 0x1c;
+	image.slot        = target;
+	const auto decode = [&](std::initializer_list<uint8_t> bytes, uint64_t relative_to) {
+		const auto end = base + 8;
+		std::memset(image.code, 0x90, 8);
+		std::copy(bytes.begin(), bytes.end(), image.code + 8 - bytes.size());
+		if (relative_to != 0) {
+			const auto displacement = static_cast<int32_t>(relative_to - end);
+			std::memcpy(image.code + 4, &displacement, sizeof(displacement));
+		}
+		return Loader::DecodeGuestCall(end, EverythingReadable);
+	};
+	const auto through_slot = decode({0xff, 0x15, 0, 0, 0, 0}, slot);
+	Check(test, through_slot && through_slot->import_slot == slot && through_slot->target == target,
+	      "a call through an import slot was not decoded");
+	const auto direct = decode({0xe8, 0, 0, 0, 0}, target);
+	Check(test, direct && direct->import_slot == 0 && direct->target == target,
+	      "a direct call was not decoded");
+	const auto jump         = base + 0x10;
+	const auto displacement = static_cast<int32_t>(slot - (jump + 6));
+	image.code[0x10]        = 0xff;
+	image.code[0x11]        = 0x25;
+	std::memcpy(image.code + 0x12, &displacement, sizeof(displacement));
+	const auto through_plt = decode({0xe8, 0, 0, 0, 0}, jump);
+	Check(test, through_plt && through_plt->import_slot == slot && through_plt->target == target,
+	      "a call to a jump through an import slot was not decoded");
+	const std::initializer_list<uint8_t> pointer_calls[] = {
+	    {0xff, 0xd0},
+	    {0x41, 0xff, 0xd3},
+	    {0xff, 0x50, 0x18},
+	    {0xff, 0x10},
+	    {0xff, 0x54, 0x24, 0x08},
+	    {0xff, 0x90, 0x10, 0x01, 0x00, 0x00},
+	    {0xff, 0x94, 0x24, 0x10, 0x01, 0x00, 0x00},
+	};
+	for (const auto& bytes: pointer_calls) {
+		const auto call = decode(bytes, 0);
+		Check(test, call && call->import_slot == 0 && call->target == 0,
+		      "a call through a pointer was not decoded");
+	}
+	Check(test, !decode({0x48, 0x89, 0xc3}, 0) && !decode({0xff, 0xe0}, 0),
+	      "an instruction that is no call was decoded as one");
+	Check(test,
+	      !Loader::DecodeGuestCall(base + 8, [](uint64_t, uint64_t) { return false; }) &&
+	          !Loader::DecodeGuestCall(3, EverythingReadable),
+	      "an unreadable address was decoded");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestFaultReportReachesTheLogFile() {
 	const char* test      = "FaultReportReachesTheLogFile";
 	const auto  log_path  = FaultReportLogPath("kyty_fault_report_");
@@ -6515,6 +6577,8 @@ void TestFaultReportReachesTheLogFile() {
 	      "the fault report does not name the guest thread or the faulting rax");
 	Check(test, text.find("\npc: virtual_memory_allocation_tests") != std::string::npos,
 	      "the fault report does not name the module of pc");
+	Check(test, text.find("\nguest calls on the stack, newest first:\n") != std::string::npos,
+	      "the fault report does not list the guest calls");
 	Check(test, text.find("rbx=1111222233334444 rcx=5555666677778888") != std::string::npos,
 	      "the fault report swapped the rbx and rcx registers");
 	Check(test, text.find("\n 00 00 00 00 00 00 00 00 5a 00") != std::string::npos,
@@ -6752,6 +6816,7 @@ int main(int argc, char** argv) {
 #endif
 	RunTest(TestGuestTlsGetAddrUsesPerThreadBlocks);
 	RunTest(TestFaultReportReachesTheLogFile);
+	RunTest(TestGuestCallDecoding);
 	// Memory callbacks remain registered for the rest of the process.
 	RunTest(TestAsanShadowLifetimeAcrossRangeEdits);
 	RunTest(TestAsanAliasedPhysicalRelease);
