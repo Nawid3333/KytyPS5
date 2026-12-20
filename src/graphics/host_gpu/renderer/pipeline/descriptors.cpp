@@ -607,7 +607,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 			static std::atomic<uint32_t> lab_stray {0};
 			if (lab_stray.fetch_add(1) < 64u) {
 				Log::WriteToConsoleAndLog(fmt::format(
-				    "[lab-2385] texture without a valid layout reads 0: address=0x{:x} {}x{}x{} "
+				    "[TABLE] texture without a valid layout reads 0: address=0x{:x} {}x{}x{} "
 				    "levels={} layers={} format={} tile={} heap={} words={:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x}\n",
 				    address, width, height, depth, levels, image_layers,
 				    static_cast<uint32_t>(format), static_cast<uint32_t>(tile), resource.heap,
@@ -631,7 +631,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 				const auto                   mip = desc.info.MipExtent(base_level);
 				if (lab_logged.fetch_add(1) < 32u) {
 					Log::WriteToConsoleAndLog(fmt::format(
-					    "[lab-2385] view past MAX_MIP as its own chain: base={} last={} max={} "
+					    "[TABLE] view past MAX_MIP as its own chain: base={} last={} max={} "
 					    "extent={}x{} -> {}x{} tile={} format={} address=0x{:x}\n",
 					    base_level, last_level, max_mip, width, height, mip.width, mip.height,
 					    static_cast<uint32_t>(tile), static_cast<uint32_t>(format), address));

@@ -235,7 +235,7 @@ void PipelineCache::Program::RefreshResources(const ShaderRecompiler::IR::SrtRun
 	static std::atomic<uint32_t> lab_lines {0};
 	if (lab_entries > 65536u && lab_lines.fetch_add(1, std::memory_order_relaxed) < 32u) {
 		Log::WriteToConsoleAndLog(fmt::format(
-		    "[lab-2385] list past the old limit of 65536: {} entries, shader 0x{:016x}\n",
+		    "[TABLE] list past the old limit of 65536: {} entries, shader 0x{:016x}\n",
 		    lab_entries, resource_plan.shader_hash));
 	}
 	if (lab_resolved) {
