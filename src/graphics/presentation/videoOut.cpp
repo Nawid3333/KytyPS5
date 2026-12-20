@@ -530,6 +530,7 @@ static int ReserveFlipRequest(VideoOutDriver::Impl& driver, int handle, int inde
 	    (video_out->slave_count != 0) != (flip_mode == VIDEO_OUT_FLIP_MODE_MASTER)) {
 		return VIDEO_OUT_ERROR_INVALID_FLIP_MODE;
 	}
+	// The GPU and the headset port can flip before the buffers are registered; those show blank.
 	if (!video_out->opened ||
 	    (!IsSpecialBufferIndex(index) && !video_out->buffers[index].Occupied() &&
 	     source != FlipRequestSource::GpuEop && video_out->bus != VIDEO_OUT_BUS_TYPE_HMD2_MAIN)) {

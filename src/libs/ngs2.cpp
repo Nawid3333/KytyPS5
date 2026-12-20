@@ -1,8 +1,10 @@
 #include "libs/ngs2.h"
 
 #include "common/assert.h"
+#include "common/file.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
+#include "kernel/fileSystem.h"
 #include "libs/ajm/atrac9_decoder.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -37,6 +39,8 @@ constexpr int32_t NGS2_ERROR_INVALID_SYSTEM_HANDLE =
     static_cast<int32_t>(0x804a8201u);
 constexpr int32_t NGS2_ERROR_INVALID_RACK_HANDLE =
     static_cast<int32_t>(0x804a8202u);
+constexpr int32_t NGS2_ERROR_INVALID_VOICE_HANDLE =
+    static_cast<int32_t>(0x804a8203u);
 constexpr int32_t NGS2_ERROR_INVALID_OUT_ADDRESS =
     static_cast<int32_t>(0x804a8010u);
 constexpr int32_t NGS2_ERROR_INVALID_OUT_SIZE =
@@ -75,6 +79,8 @@ constexpr int32_t NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX =
     static_cast<int32_t>(0x804a8357u);
 constexpr int32_t NGS2_ERROR_INVALID_VOICE_PARAM_ID =
     static_cast<int32_t>(0x804a835au);
+constexpr int32_t NGS2_ERROR_NULL_PARAM_LIST =
+    static_cast<int32_t>(0x804a8360u);
 constexpr int32_t NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE =
     static_cast<int32_t>(0x804a8361u);
 constexpr int32_t NGS2_ERROR_INVALID_VOICE_CONTROL_ID =
@@ -3409,15 +3415,25 @@ struct Ngs2RiffChunk {
 	uint32_t size = 0;
 };
 
-// A waveform in guest memory, read at offsets from its start.
+// A waveform in guest memory or in a file, read at offsets from its start.
 struct Ngs2WaveformReader {
-	const uint8_t* data = nullptr;
-	size_t         size = 0;
+	const uint8_t* data       = nullptr;
+	size_t         size       = 0;
+	Common::File*  file       = nullptr;
+	uint32_t       file_start = 0;
 
 	// Copies `n` bytes at `offset` into `out`; false when they are not all inside the data.
 	bool ReadAt(uint64_t offset, void* out, size_t n) const {
-		if (data == nullptr || offset + n > size) {
+		if ((data == nullptr && file == nullptr) || offset + n > size) {
 			return false;
+		}
+		if (file != nullptr) {
+			uint32_t bytes_read = 0;
+			if (!file->Seek(file_start + offset)) {
+				return false;
+			}
+			file->Read(out, static_cast<uint32_t>(n), &bytes_read);
+			return bytes_read == n;
 		}
 		std::memcpy(out, data + offset, n);
 		return true;
@@ -3534,6 +3550,30 @@ int KYTY_SYSV_ABI Ngs2ParseWaveformData(const void* data, size_t data_size,
 		info->format.num_channels  = 0;
 	}
 	return Ngs2ParseWaveform({static_cast<const uint8_t*>(data), data_size}, info);
+}
+
+int KYTY_SYSV_ABI Ngs2ParseWaveformFile(const char* path, uint32_t offset, Ngs2WaveformInfo* info) {
+	PRINT_NAME();
+	LOGF("\t path = %s, offset = %" PRIu32 "\n", path != nullptr ? path : "(null)", offset);
+
+	if (info != nullptr) {
+		info->format.waveform_type = 0;
+		info->format.num_channels  = 0;
+	}
+	Common::File       file;
+	Ngs2WaveformReader reader;
+	if (path != nullptr &&
+	    file.Open(LibKernel::FileSystem::GetRealFilename(path), Common::File::Mode::Read) &&
+	    offset <= file.Size()) {
+		reader = {nullptr, static_cast<size_t>(file.Size() - offset), &file, offset};
+	}
+	const int result = Ngs2ParseWaveform(reader, info);
+	if (result == OK) {
+		info->data_offset += offset;
+		info->blocks[0].data_offset += offset;
+	}
+	LOGF("\t result = 0x%08" PRIx32 "\n", static_cast<uint32_t>(result));
+	return result;
 }
 
 int KYTY_SYSV_ABI Ngs2CalcWaveformBlock(const Ngs2WaveformFormat* format, uint32_t sample_pos,
@@ -3914,8 +3954,12 @@ static Ngs2VoiceInternal* Ngs2FindPatchDestination(uintptr_t handle) {
 int KYTY_SYSV_ABI Ngs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamHeader* param_list) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(param_list == nullptr);
-	EXIT_NOT_IMPLEMENTED(voice_handle == 0);
+	if (param_list == nullptr) {
+		return NGS2_ERROR_NULL_PARAM_LIST;
+	}
+	if (voice_handle == 0) {
+		return NGS2_ERROR_INVALID_VOICE_HANDLE;
+	}
 
 	auto* voice = reinterpret_cast<Ngs2VoiceInternal*>(voice_handle);
 
@@ -4350,6 +4394,9 @@ struct Ngs2VoiceCommand {
 
 int KYTY_SYSV_ABI Ngs2VoiceRunCommands(uintptr_t voice_handle, const void* commands,
                                        size_t num_commands) {
+	if (voice_handle == 0) {
+		return NGS2_ERROR_INVALID_VOICE_HANDLE;
+	}
 	auto*             voice = reinterpret_cast<Ngs2VoiceInternal*>(voice_handle);
 	Common::LockGuard lock(voice->rack->ngs->mutex);
 	const auto*       params = static_cast<const Ngs2VoiceCommand*>(commands);
@@ -4402,7 +4449,9 @@ int KYTY_SYSV_ABI Ngs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* stat
                                     size_t state_size) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(voice_handle == 0);
+	if (voice_handle == 0) {
+		return NGS2_ERROR_INVALID_VOICE_HANDLE;
+	}
 	if (state_size < sizeof(Ngs2VoiceState)) {
 		return NGS2_ERROR_INVALID_OUT_SIZE;
 	}
@@ -4493,7 +4542,9 @@ int KYTY_SYSV_ABI Ngs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* stat
 int KYTY_SYSV_ABI Ngs2VoiceGetStateFlags(uintptr_t voice_handle, uint32_t* state_flags) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(voice_handle == 0);
+	if (voice_handle == 0) {
+		return NGS2_ERROR_INVALID_VOICE_HANDLE;
+	}
 	if (state_flags == nullptr) {
 		return NGS2_ERROR_INVALID_OUT_ADDRESS;
 	}
@@ -4514,7 +4565,10 @@ int KYTY_SYSV_ABI Ngs2VoiceQueryInfo(uintptr_t voice_handle, uint32_t query_id, 
 	struct SetupInfo {
 		uint32_t channels, flags;
 	};
-	EXIT_NOT_IMPLEMENTED(voice_handle == 0 || info == nullptr);
+	if (voice_handle == 0) {
+		return NGS2_ERROR_INVALID_VOICE_HANDLE;
+	}
+	EXIT_NOT_IMPLEMENTED(info == nullptr);
 	EXIT_NOT_IMPLEMENTED(query_id != 0x4001 || info_size != sizeof(SetupInfo));
 
 	auto* voice = reinterpret_cast<Ngs2VoiceInternal*>(voice_handle);
@@ -4536,7 +4590,10 @@ int KYTY_SYSV_ABI Ngs2VoiceGetPortInfo(uintptr_t voice_handle, uint32_t port, vo
 		uint32_t  delay_samples, input;
 		uintptr_t dest;
 	};
-	EXIT_NOT_IMPLEMENTED(voice_handle == 0 || info == nullptr || info_size != sizeof(PortInfo));
+	if (voice_handle == 0) {
+		return NGS2_ERROR_INVALID_VOICE_HANDLE;
+	}
+	EXIT_NOT_IMPLEMENTED(info == nullptr || info_size != sizeof(PortInfo));
 
 	auto* voice = reinterpret_cast<Ngs2VoiceInternal*>(voice_handle);
 

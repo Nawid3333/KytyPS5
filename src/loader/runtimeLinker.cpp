@@ -21,6 +21,7 @@
 #include "kernel/pthread.h"
 #include "loader/elf.h"
 #include "loader/gamePatch.h"
+#include "loader/guestCalls.h"
 #include "loader/guestInstructionPatcher.h"
 #include "loader/symbolDatabase.h"
 #include "loader/x64InstructionEmulator.h"
@@ -705,6 +706,8 @@ ReportUnhandledHostException(const Common::HostException::ExceptionInfo& excepti
 		report.push_back('\n');
 	}
 	Log::WriteToConsoleAndLog(std::string_view(report.data(), report.size()));
+	Log::WriteToConsoleAndLog(Common::Singleton<RuntimeLinker>::Instance()->DescribeGuestCalls(
+	    info->exception_address, info->rsp));
 	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
 	     " access=%u address=0x%016" PRIx64 "\n",
 	     static_cast<unsigned>(info->type), info->native_code, info->exception_address,
@@ -1517,6 +1520,80 @@ void RuntimeLinker::StackTrace(uint64_t frame_ptr, uint64_t stack_ptr) {
 		          : Common::FilenameWithoutDirectory(Common::PathToGenericString(p->file_name))
 		                .c_str()));
 	}
+}
+
+static std::string NameImport(Program* program, uint64_t slot) {
+	std::string name;
+	if (program == nullptr || program->dynamic_info == nullptr) {
+		return name;
+	}
+	ForEachRelocation(program, [&](Elf64_Rela* r, uint32_t /*index*/, bool /*jmprela_table*/) {
+		const auto type = r->GetType();
+		if (program->base_vaddr + r->r_offset != slot ||
+		    (type != R_X86_64_JUMP_SLOT && type != R_X86_64_GLOB_DAT)) {
+			return;
+		}
+		const auto ri = GetRelocationInfo(r, program);
+		name = ri.resolved ? (ri.dbg_name.empty() ? ri.name : ri.dbg_name) : ri.name + " (missing)";
+	});
+	return name;
+}
+
+std::string RuntimeLinker::DescribeGuestCalls(uint64_t pc, uint64_t stack_ptr) {
+	constexpr uint64_t CODE_BYTES  = 256;
+	constexpr int      CODE_CALLS  = 4;
+	constexpr int      STACK_WORDS = 2048;
+	constexpr int      STACK_CALLS = 16;
+
+	const auto is_code = [](uint64_t addr) {
+		return addr >= SYSTEM_RESERVED + CODE_BASE_OFFSET && addr < g_desired_base_addr;
+	};
+	const auto place = [this](uint64_t addr) {
+		const auto* p = FindProgramByAddr(addr);
+		return p == nullptr
+		           ? fmt::format("0x{:x}", addr)
+				   : fmt::format("{}+0x{:x}", Common::PathToString(p->file_name.filename()),
+				                 addr - p->base_vaddr);
+	};
+	std::string text;
+	if (is_code(pc)) {
+		int count = 0;
+		text += "imports called in the code before pc, nearest first:\n";
+		for (uint64_t end = pc; end > pc - CODE_BYTES && count < CODE_CALLS; end--) {
+			const auto call = DecodeGuestCall(end, IsReadableRange);
+			if (!call || call->import_slot == 0) {
+				continue;
+			}
+			const auto name = NameImport(FindProgramByAddr(call->import_slot), call->import_slot);
+			if (!name.empty()) {
+				text += fmt::format("  {} {}\n", place(end), name);
+				count++;
+			}
+		}
+	}
+	text += "guest calls on the stack, newest first:\n";
+	int count = 0;
+	for (int i = 0; i < STACK_WORDS && count < STACK_CALLS; i++) {
+		const uint64_t slot = stack_ptr + static_cast<uint64_t>(i) * sizeof(uint64_t);
+		if (!IsReadableRange(slot, sizeof(uint64_t))) {
+			break;
+		}
+		const auto address = *reinterpret_cast<const uint64_t*>(slot);
+		const auto call =
+		    is_code(address) ? DecodeGuestCall(address, IsReadableRange) : std::nullopt;
+		if (!call) {
+			continue;
+		}
+		auto name = call->import_slot == 0
+		                ? std::string()
+		                : NameImport(FindProgramByAddr(call->import_slot), call->import_slot);
+		if (name.empty()) {
+			name = call->target == 0 ? "through a pointer" : place(call->target);
+		}
+		text += fmt::format("  {} {}\n", place(address), name);
+		count++;
+	}
+	return text;
 }
 
 void RuntimeLinker::StopAllModules() {

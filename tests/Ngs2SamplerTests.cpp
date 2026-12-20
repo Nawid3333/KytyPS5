@@ -5,9 +5,19 @@
 #include <complex>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <numbers>
 #include <thread>
+
+namespace Libs::LibKernel::FileSystem {
+
+std::filesystem::path GetRealFilename(const std::string& mounted_file_name) {
+	return mounted_file_name;
+}
+
+} // namespace Libs::LibKernel::FileSystem
 
 using namespace Libs::Audio::Ngs2;
 
@@ -1529,6 +1539,27 @@ void TestVoiceCommandIndexes() {
 	      "a port volume command did not apply");
 }
 
+void TestNullVoiceHandle() {
+	std::array<uint8_t, 64> output;
+	output.fill(0xab);
+	const Ngs2VoiceEventParam event {{sizeof(Ngs2VoiceEventParam), 0, 6}, 1};
+	const Ngs2VoiceCommand    volume {6, 0, 1, 0, {.f = 0.5f}};
+	Check(Ngs2VoiceControl(0, &event.header) == NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceControl(0, nullptr) == NGS2_ERROR_NULL_PARAM_LIST &&
+	          Ngs2VoiceRunCommands(0, &volume, 1) == NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceRunCommands(0, nullptr, 0) == NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceGetState(0, nullptr, 0) == NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceGetState(0, reinterpret_cast<Ngs2VoiceState*>(output.data()),
+	                            output.size()) == NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceGetStateFlags(0, reinterpret_cast<uint32_t*>(output.data())) ==
+	              NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceQueryInfo(0, 0x4001, output.data(), 8) == NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceGetPortInfo(0, 0, output.data(), 24) == NGS2_ERROR_INVALID_VOICE_HANDLE,
+	      "a null voice handle did not return its error");
+	Check(std::ranges::all_of(output, [](uint8_t b) { return b == 0xab; }),
+	      "a call on a null voice handle wrote its output");
+}
+
 // A render checks the system handle, then the buffer array, then each buffer in index order, and
 // returns the first failure.
 void TestRenderBufferChecks() {
@@ -2750,6 +2781,41 @@ void TestParseAtrac9Headers() {
 		          Untouched(info, offsetof(Ngs2WaveformInfo, blocks) + sizeof(Ngs2WaveformBlock)),
 		      "an ATRAC9 header parsed to the wrong block");
 	}
+}
+
+void TestParseWaveformFile() {
+	constexpr uint32_t start  = 5;
+	const auto         stereo = HexBytes(STEREO_ATRAC9);
+	const auto         path   = std::filesystem::temp_directory_path() / "kyty_ngs2_waveform.at9";
+	{
+		std::ofstream out(path, std::ios::binary);
+		out.write("12345", start);
+		out.write(reinterpret_cast<const char*>(stereo.data()),
+		          static_cast<std::streamsize>(stereo.size()));
+	}
+	const auto       name = path.string();
+	Ngs2WaveformInfo memory;
+	Ngs2WaveformInfo info;
+	Check(ParseWaveform(stereo, stereo.size(), memory) == OK, "the stereo header did not parse");
+	memory.data_offset += start;
+	memory.blocks[0].data_offset += start;
+	std::memset(&info, 0xab, sizeof(info));
+	Check(Ngs2ParseWaveformFile(name.c_str(), start, &info) == OK &&
+	          std::memcmp(&info, &memory, sizeof(info)) == 0,
+	      "a waveform in a file parsed to other values than in memory");
+	const auto fails = [&](const char* file, uint32_t offset) {
+		std::memset(&info, 0xab, sizeof(info));
+		return Ngs2ParseWaveformFile(file, offset, &info) == NGS2_ERROR_INVALID_WAVEFORM_DATA &&
+		       info.format.waveform_type == 0 && info.format.num_channels == 0;
+	};
+	Check(fails(name.c_str(), 0) && fails(name.c_str(), start + 1) &&
+	          fails(name.c_str(), start + static_cast<uint32_t>(stereo.size()) + 1) &&
+	          fails(nullptr, 0),
+	      "a file without a waveform at the offset parsed");
+	Check(Ngs2ParseWaveformFile(name.c_str(), start, nullptr) == NGS2_ERROR_INVALID_OUT_ADDRESS,
+	      "a null waveform info was accepted");
+	std::filesystem::remove(path);
+	Check(fails(name.c_str(), start), "a missing file parsed");
 }
 
 // Each chunk is the first of its id, found by a walk from offset 12. A missing chunk or a read past
@@ -4332,6 +4398,7 @@ int main() {
 	TestMasteringMatrixSpill();
 	TestMasteringOutputRange();
 	TestVoiceCommandIndexes();
+	TestNullVoiceHandle();
 	TestRenderBufferChecks();
 	TestFailedRender();
 	TestRenderBufferWrites();
@@ -4388,6 +4455,7 @@ int main() {
 	TestPcmBlocksEndWithTheirData();
 	TestPcmWaveformTypes();
 	TestParseAtrac9Headers();
+	TestParseWaveformFile();
 	TestParseWaveformErrors();
 	TestPcmFrameGather();
 	TestDecodedDataSizeAndEmptyBlockCallbacks();

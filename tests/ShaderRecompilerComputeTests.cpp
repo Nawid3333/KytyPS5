@@ -14140,6 +14140,70 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckMovedArrayLookup() {
+    constexpr const char *name = "MovedArrayLookup";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x10000;
+    constexpr uint64_t slice = 0x1000;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000,
+                0, &direct_offset) == 0 &&
+                Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                              direct_offset, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "array allocation failed");
+    std::memset(mapped, 0, allocation_size);
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &textures = context.GetTextureCache();
+      const auto Array = [&](uint64_t address, uint32_t layers) {
+        return MakeLinearDesc(address, layers * slice, vk::Format::eR32Uint,
+                              Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+                              {1024, 1, 1}, layers, 4, 1);
+      };
+      auto old_array = Array(base, 2);
+      const auto old_id = textures.FindImage(old_array);
+      auto moved_array = Array(base + slice, 2);
+      const auto moved_id = textures.FindImage(moved_array);
+      Require(name, "overlapping arrays",
+              old_id != moved_id && TextureCacheTestAccess::Contains(textures, old_id),
+              "an array moved by one layer did not get its own image beside the old one");
+      auto target = Array(base + slice, 1);
+      target.type = BindingType::RenderTarget;
+      target.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+      const auto target_id = textures.FindImage(target);
+      Require(name, "first layer of the moved array",
+              target_id == moved_id && target.view_info.base_layer == 0,
+              "a target at an array's base resolved to a later layer of the old array");
+      auto last = Array(base, 1);
+      Require(name, "first layer of the old array",
+              textures.FindImage(last) == old_id && last.view_info.base_layer == 0,
+              "the old array lost its own first layer");
+      auto tail = Array(base + 2 * slice, 1);
+      Require(name, "second layer of the moved array",
+              textures.FindImage(tail) == moved_id && tail.view_info.base_layer == 1,
+              "a layer that only the moved array holds was not found there");
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                                   allocation_size) == 0,
+            "array allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // A sampled sRGB texture views as sRGB, or as UNorm when a paired sampler skips degamma; an
   // 8 sRGB texture views as sRGB only where the device filters R8_SRGB.
   void CheckSampledSrgbViews() {
@@ -19882,14 +19946,6 @@ public:
         AppendStoreVgpr(&lod_test.code, 0, 0);
         AppendEnd(&lod_test.code);
         const auto lod_program = CompileCase(lod_test, SubgroupSize());
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-        ExpectFatal("TextureMinLodBeyondView", [&] {
-          auto invalid_lod = lod_descriptor;
-          invalid_lod.dwords[1] |= 1024u << 8u;
-          (void)RenderExecutorTestAccess::ResolveTexture(
-              executor, lod_program.program.info.images[0], invalid_lod);
-        });
-#endif
         const auto lod_binding = RenderExecutorTestAccess::ResolveTexture(
             executor, lod_program.program.info.images[0], lod_descriptor);
         for (uint32_t mip = 0; mip < 4; ++mip) {
@@ -19912,6 +19968,7 @@ public:
             LodCase{0, 0, 1.0f, 1.0f},   LodCase{0, 256, 2.0f, 2.0f},
             LodCase{0, 384, 3.0f, 2.0f}, LodCase{1, 384, 3.0f, 2.0f},
             LodCase{1, 512, 4.0f, 4.0f}, LodCase{1, 0, 2.0f, 2.0f},
+            LodCase{0, 978, 8.0f, 8.0f}, LodCase{3, 978, 8.0f, 8.0f},
             LodCase{0, 256, 2.0f, 2.0f}};
         std::array<vk::ImageView, lod_cases.size()> views{};
         for (size_t index = 0; index < lod_cases.size(); ++index) {
@@ -55303,6 +55360,27 @@ void CheckDepthTextureEncoding() {
               IsSupportedDepthTextureEncoding(msaa_depth_flag),
           "uncompressed depth rejected inactive metadata settings");
 
+  auto unflushed_single_sample = disabled_metadata;
+  unflushed_single_sample.fields[6] = 0x00000409u;
+  Require("DepthTextureEncoding", "MSAA flag without compression",
+          IsSupportedDepthTextureEncoding(unflushed_single_sample),
+          "uncompressed single-sample depth rejected an inactive MSAA setting");
+
+  const ShaderTextureResource streamed_array{{
+      0x1436fb00u, 0xc1600000u, 0x0167c27fu, 0xd1800924u,
+      0x00000001u, 0x00005400u, 0x00000000u, 0x00000008u,
+  }};
+  auto pitched_array = streamed_array;
+  pitched_array.fields[5] = 0x00000003u;
+  auto volume_pitch = disabled_metadata;
+  volume_pitch.fields[3] = (volume_pitch.fields[3] & 0x0fffffffu) | (10u << 28u);
+  volume_pitch.fields[5] |= 1u;
+  Require("DepthTextureEncoding", "array pitch and LOD warning",
+          IsSupportedDepthTextureEncoding(streamed_array) &&
+              IsSupportedDepthTextureEncoding(pitched_array) &&
+              !IsSupportedDepthTextureEncoding(volume_pitch),
+          "a 2D array rejected its array pitch or LOD warning, or a volume lost its pitch mode");
+
   const ShaderTextureResource first_use_depth{{
       0x0225fc00u, 0x01600000u, 0x00000000u, 0x91800924u,
       0x00000000u, 0x00700000u, 0x80280000u, 0x000225fdu,
@@ -60588,6 +60666,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--image-edge-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckImageEdgeWrites();
+    vulkan.CheckMovedArrayLookup();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--depth-bits-only") == 0) {
@@ -61671,6 +61750,7 @@ int main(int argc, char **argv) {
     vulkan.CheckSampledDccClear();
     vulkan.CheckDepthBitsCopy();
     vulkan.CheckImageEdgeWrites();
+    vulkan.CheckMovedArrayLookup();
     vulkan.CheckSampledSrgbViews();
     vulkan.CheckUnmappedTexture();
     vulkan.CheckMsaaStorageClear();
