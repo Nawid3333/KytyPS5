@@ -16463,6 +16463,69 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckBlockImagePieceWrite() {
+    constexpr const char *name = "BlockImagePieceWrite";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x10000;
+    constexpr uint64_t piece = 0x1000;
+    constexpr u32 loaded = 0x11111111u;
+    constexpr u32 written = 0x22222222u;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, 0x10000, 0, &direct_offset) == 0,
+            "block image allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, 0x10000) == 0,
+            "block image mapping failed");
+    std::fill_n(static_cast<u32 *>(mapped), allocation_size / sizeof(u32), loaded);
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &textures = context.GetTextureCache();
+      context.MapMemory(base, allocation_size);
+      auto desc = MakeLinearDesc(base, 0, vk::Format::eBc7UnormBlock,
+          Prospero::BufferFormat::kBc7UNorm, Prospero::ImageType::kColor2D, {256, 256, 1}, 1, 16, 1);
+      desc.info.tile_mode = Prospero::TileMode::kStandard4KB;
+      desc.info.UpdateSize();
+      Require(name, "layout", desc.info.data.size == allocation_size,
+              fmt::format("a 256x256 BC7 image takes {:#x} bytes", desc.info.data.size));
+      const auto image = textures.FindImage(desc);
+      (void)textures.FindTexture(image, desc);
+      const auto block = [&](int32_t x) {
+        return ReadCachedTexel(name, context, image, {x, 0, 0}, {4, 4, 1})[0];
+      };
+      Require(name, "first upload", block(0) == loaded && block(64) == loaded,
+              "the image does not hold its guest bytes");
+      auto [buffer, offset] =
+          context.GetBufferCache().ObtainBuffer(base + piece, piece, true);
+      buffer->Fill(offset, piece, written);
+      textures.InvalidateMemoryFromGPU(base + piece, piece);
+      (void)textures.FindTexture(image, desc);
+      const auto kept = block(0);
+      const auto filled = block(64);
+      Require(name, "piece written through a buffer", kept == loaded && filled == written,
+              fmt::format("block 0 holds {:08x}, the written block {:08x}", kept, filled));
+      context.UnmapMemory(base, allocation_size);
+      context.GetCommandScheduler().Finish();
+    });
+    context.ShutdownGpu();
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                                   allocation_size) == 0,
+            "block image release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckRawBlockMipChain() {
     constexpr const char *name = "RawBlockMipChain";
     constexpr uintptr_t base = 0x0000000205000000ull;
@@ -60489,6 +60552,11 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageLoadDepthBits());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--block-image-piece-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckBlockImagePieceWrite();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--raw-block-chain-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRawBlockMipChain();
@@ -61573,6 +61641,7 @@ int main(int argc, char **argv) {
     vulkan.CheckSampledDccClear();
     vulkan.CheckUnmappedColorMetadata();
     vulkan.CheckDepthBitsCopy();
+    vulkan.CheckBlockImagePieceWrite();
     vulkan.CheckRawBlockMipChain();
     vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();
