@@ -48,6 +48,7 @@ private:
 };
 
 void GpuWait(uint64_t nanoseconds);
+void MemoryFault(uint64_t address, bool write, uint64_t nanoseconds);
 void TextureUpload(const ImageInfo& info, const Upload& upload);
 void Flip();
 
