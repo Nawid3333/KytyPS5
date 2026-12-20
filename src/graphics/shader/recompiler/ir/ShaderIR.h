@@ -651,6 +651,7 @@ struct DescriptorSource {
 		uint32_t                    heap_offset        = 0;
 		uint32_t table_record_bytes = 0;
 		bool     table_scalar = false;
+		bool     heap_records = false;
 		bool     indexed = false;
 		bool     signed_count = false;
 		uint32_t workgroup_axis  = UINT32_MAX;

@@ -206,6 +206,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	result               = {.slots            = selected.buffer->BufferDeviceAddress(),
 	                        .slot_count       = static_cast<uint32_t>(selected.slots.size() - 1u),
 	                        .needs_conversion = !selected.converted.empty(),
+	                        .drops_images     = !selected.dropped.empty(),
 	                        .kinds            = selected.kinds};
 	return true;
 }
@@ -307,6 +308,11 @@ void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
 	std::copy_n(words.begin() + offset,
 	            std::min<size_t>(key.r128 ? 4u : 8u, words.size() - offset),
 	            key.value.dwords.begin());
+	if (IR::ImageHeapDropsImage(view.root, key.value)) {
+		view.dropped.insert(offset);
+	} else {
+		view.dropped.erase(offset);
+	}
 	if (IR::ImageHeapNeedsConversion(view.root, key.value)) {
 		view.converted.insert(offset);
 	} else {

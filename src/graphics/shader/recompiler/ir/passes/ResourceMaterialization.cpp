@@ -621,7 +621,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const bool byte_keys = IsBoundedDescriptorTable(program, indirect);
 	const bool buffer_selector = validate_buffer_keys != nullptr && byte_keys && selector != nullptr;
 	const bool  counted_heap     = !indirect.heap_count.IsEmpty();
-	const bool  absolute_offsets = counted_heap || (byte_keys && !buffer_selector);
+	const bool  listed_heap      = counted_heap || indirect.heap_records;
+	const bool  absolute_offsets = listed_heap || (byte_keys && !buffer_selector);
 	auto* selector_keys = selector != nullptr
 	    ? &program.selector_keys[program.selector_groups[source_index]] : nullptr;
 	auto& keys = selector_keys != nullptr ? selector_keys->values : program.material_keys;
@@ -650,7 +651,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			    image.resource_class != ImageResourceClass::Sampled ||
 			    image.mip_mode == ImageMipMode::Dynamic ||
 			    !runtime.image_heap->Acquire({base, size, step, first, count, &image}, view) ||
-			    (counted_heap && (view.needs_conversion || view.slot_count < size / 4u))) {
+			    (listed_heap && (view.needs_conversion || view.slot_count < size / 4u)) ||
+			    (indirect.heap_records && view.drops_images)) {
 				counted_view = view;
 				return false;
 			}
@@ -746,8 +748,28 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			return false;
 		}
 		if (byte_keys && table_size > UINT32_MAX) return failed("table geometry");
+		if (indirect.heap_records) {
+			descriptors[resource_index] = {.dword_count = dword_count};
+			const auto first   = uint64_t {indirect.table_offset} + (indirect.table_immediate & ~3u);
+			const auto records = table_size >= first + 4u
+			    ? (table_size - first - 4u) / indirect.table_stride + 1u : 0u;
+			const bool used = records != 0u && records <= MaxIndirectDescriptorProbes &&
+			    table_size <= UINT32_MAX &&
+			    use_heap(table_base, table_size, indirect.table_stride, first, records);
+			static std::atomic<uint32_t> heap_uses {0}, list_uses {0};
+			const auto uses = ++(used ? heap_uses : list_uses);
+			if (std::has_single_bit(uses)) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[TABLE] records of a light list read through the {}, {} times: shader=0x{:016x} "
+				    "records={} stride={} offset={} slots={} conversion={} dropped={}\n",
+				    used ? "heap" : "list", uses, program.shader_hash, records, indirect.table_stride,
+				    first, counted_view.slot_count, counted_view.needs_conversion,
+				    counted_view.drops_images));
+			}
+			if (used) return true;
+		}
 		bool use_selector = selector != nullptr;
-		if (absolute_offsets && !counted_heap && selector != nullptr) {
+		if (absolute_offsets && !listed_heap && selector != nullptr) {
 			ShaderBufferResource material;
 			if (!DecodeBufferDescriptor(material_value, material)) return false;
 			use_selector = CanReadIndexedSelector(material, selector->offset);
@@ -1975,6 +1997,11 @@ bool ImageHeapNeedsConversion(const ImageResource& root, const DescriptorValue& 
 	        ImageConversionFormat(format) != Prospero::BufferFormat::kInvalid ||
 	        (root.unfiltered_access_only && format == Prospero::BufferFormat::k16UInt &&
 	         tile == Prospero::TileMode::kDepth));
+}
+
+bool ImageHeapDropsImage(const ImageResource& root, DescriptorValue value) {
+	return !NullImageDescriptor(value) && ValidImageDescriptor(value, root.r128) &&
+	       ImageHeapKind(root, value) == 0u;
 }
 
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value) {

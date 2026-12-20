@@ -7368,7 +7368,8 @@ public:
               "comparison sampling must share color views, exclude integers and keep D32 separate from R32");
       draw();
       Require(name, "conversion report",
-              acquire(sampled) && !view.needs_conversion && acquire(unfiltered) && view.needs_conversion,
+              acquire(sampled) && !view.needs_conversion && acquire(unfiltered) && view.needs_conversion &&
+                  view.drops_images,
               "the heap did not report the textures it reads as null for lack of a conversion");
       draw();
       write(9, {});

@@ -183,6 +183,7 @@ bool ReadTestMemory(void *userdata, uint64_t address, std::span<uint32_t> values
 struct FakeImageHeap final : ImageHeapSource {
   bool accept = true;
   bool needs_conversion = false;
+  bool drops_images = false;
   uint32_t slot_count = 36u;
   std::vector<DescriptorValue> kinds;
   std::vector<ImageHeapRequest> requests;
@@ -190,7 +191,7 @@ struct FakeImageHeap final : ImageHeapSource {
     requests.push_back(request);
     if (!accept) return false;
     view = {.slots = 0x123456789abcull, .slot_count = slot_count,
-            .needs_conversion = needs_conversion, .kinds = kinds};
+            .needs_conversion = needs_conversion, .drops_images = drops_images, .kinds = kinds};
     return true;
   }
 };
@@ -4799,7 +4800,8 @@ void TestCountedRowImageSelector() {
                        EmptyMask, UnprovenMask, WrongMask, AnyBound, MaskedStepTwo, Spilled,
                        MergedInitial, MissingBound, PreviousIteration,
                        InvariantMask, PossiblyEmptyMask };
-  const auto make_plan = [](Variant variant = Variant::Valid, uint32_t capacity = 16u) {
+  const auto make_plan = [](Variant variant = Variant::Valid, uint32_t capacity = 16u,
+                            ValueOpcode access = ValueOpcode::ImageRead) {
     Fixture fixture;
     const bool masked = variant >= Variant::Masked;
     const bool cyclic_mask = variant >= Variant::InvariantMask;
@@ -4980,9 +4982,15 @@ void TestCountedRowImageSelector() {
     MemoryInfo sample;
     sample.kind = ResourceKind::Image;
     sample.image_dimension = Decoder::ImageDimension::Dim2D;
-    fixture.Emit(ValueOpcode::ImageSampleRaw,
-        {fixture.Image(image_words), fixture.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)}),
-         fixture.ImageAddress(), Value(true)}, fixture.AddMemory(sample, 0x40));
+    const bool samples = access == ValueOpcode::ImageSampleRaw;
+    const auto image = fixture.Image(image_words);
+    if (samples)
+      fixture.Emit(access,
+          {image, fixture.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)}),
+           fixture.ImageAddress(), Value(true)}, fixture.AddMemory(sample, 0x40));
+    else
+      fixture.Emit(access, {image, fixture.ImageAddress(), Value(true)},
+                   fixture.AddMemory(sample, 0x40));
     if (induction != nullptr) {
       const auto step = fixture.Emit(ValueOpcode::IAdd32,
           {Value(induction), Value(variant == Variant::StepTwo ||
@@ -5008,6 +5016,14 @@ void TestCountedRowImageSelector() {
       Check(selector->stride == 4u && selector->offset == 0u &&
                 selector->rows->stride == uint64_t(capacity) * 4u,
             "counted-row selector changed native row or element byte spacing");
+    Check(source.indirect_descriptor->heap_records == (samples && selector && selector->rows),
+          "only samples of a counted row's records can use an image heap");
+    if (source.indirect_descriptor->heap_records) {
+      const auto *slot = image.ResolveInstruction()->Arg(0).ResolveInstruction();
+      Check(slot != nullptr && (slot->GetOpcode() == ValueOpcode::SelectU32 ||
+                                slot->GetOpcode() == ValueOpcode::IAdd32),
+            "a counted row sample's key is not the byte offset of its descriptor");
+    }
     if (stable_index)
       Check(EquivalentValue(fixture.program,
                 fixture.program.descriptor_sources[selector->rows->source].dwords[0],
@@ -5189,6 +5205,67 @@ void TestCountedRowImageSelector() {
             {.user_data = user_data, .userdata = &overflow, .read_specialization_memory = read_overflow},
             snapshot, specialization) && overflow.count_reads == 1u && overflow.other_reads == 0u,
         "sum of active row prefixes exceeded the entry cap or read keys before validation");
+
+  {
+    user_data[2] = 64u;
+    user_data[6] = 5u;
+    for (uint32_t tile = 0; tile < 5u; ++tile) at(CountBase + tile * 4u) = 0u;
+    for (uint32_t index = 0; index < 64u; ++index) at(KeyBase + index * 4u) = PoisonKey;
+    at(CountBase) = 2u; at(CountBase + 8u) = 1u;
+    at(KeyBase) = 2u; at(KeyBase + 4u) = 1u; at(KeyBase + 128u) = 3u;
+    FakeImageHeap heap;
+    auto resident = runtime;
+    resident.image_heap = &heap;
+    const uint64_t table_size = uint64_t {user_data[10]} * ((user_data[9] >> 16u) & 0x3fffu) == 0u
+        ? user_data[10] : uint64_t {user_data[10]} * ((user_data[9] >> 16u) & 0x3fffu);
+    ResourceSnapshot listed;
+    ResourceSpecialization listed_specialization;
+    const auto find = [](const ResourceSnapshot &from, uint32_t table, uint32_t key) {
+      for (uint32_t entry = 0; entry < from.flattened_srt[table]; ++entry)
+        if (from.flattened_srt[table + 1u + entry * 2u] == key)
+          return from.images[from.flattened_srt[table + 2u + entry * 2u]].dwords;
+      return decltype(DescriptorValue::dwords) {};
+    };
+    for (const auto variant : {Variant::Valid, Variant::Masked, Variant::Spilled, Variant::MergedInitial}) {
+      const auto list_plan = make_plan(variant);
+      const auto sampled = make_plan(variant, 16u, ValueOpcode::ImageSampleRaw);
+      heap = {};
+      heap.slot_count = static_cast<uint32_t>(table_size / 4u);
+      memory.reads = 0u;
+      Check(MaterializeResources(sampled, resident, snapshot, specialization) &&
+                heap.requests.size() == 1u && heap.requests[0].base == MaterialBase &&
+                heap.requests[0].size == table_size && heap.requests[0].step == 396u &&
+                heap.requests[0].first == 184u &&
+                heap.requests[0].count == (table_size - 188u) / 396u + 1u &&
+                snapshot.images.size() == 1u && !captured(KeyBase, 4u) && !captured(CountBase, 4u),
+            "a counted row sample read its list or asked for the wrong heap");
+      Check(MaterializeResources(list_plan, runtime, listed, listed_specialization), "the row list was declined");
+      const auto check_list = [&](const SrtRuntime &list_runtime, const char *message) {
+        Check(MaterializeResources(sampled, list_runtime, snapshot, specialization) &&
+                  snapshot.images.size() == listed.images.size() && snapshot.images.size() > 1u, message);
+        const auto offset = specialization.images[0].indirect_mapping_offset;
+        const auto listed_offset = listed_specialization.images[0].indirect_mapping_offset;
+        Check(snapshot.flattened_srt[offset] == listed.flattened_srt[listed_offset], message);
+        for (const auto key : {1u, 2u, 3u})
+          Check(find(snapshot, offset, key * 396u + 184u) == find(listed, listed_offset, key) &&
+                    find(snapshot, offset, key * 396u + 184u)[0] != 0u, message);
+      };
+      check_list(runtime, "a counted row sample without a heap lost its listed keys");
+      --heap.slot_count;
+      check_list(resident, "a counted row sample used a heap that ends before its table");
+      ++heap.slot_count;
+      heap.needs_conversion = true;
+      check_list(resident, "a counted row sample used a heap with textures that need conversion");
+      heap.needs_conversion = false;
+      heap.drops_images = true;
+      check_list(resident, "a counted row sample used a heap that reads some of its textures as null");
+      heap.drops_images = false;
+      heap.accept = false;
+      check_list(resident, "a counted row sample lost its keys when the heap declined the table");
+    }
+    for (const auto base : {CountBase, KeyBase + 128u}) at(base) = 0u;
+    at(CountBase + 8u) = 0u;
+  }
 
   auto sparse_plan = make_plan(Variant::Valid, 1u << 16u);
   user_data[2] = 2u * (1u << 16u) + 1u;

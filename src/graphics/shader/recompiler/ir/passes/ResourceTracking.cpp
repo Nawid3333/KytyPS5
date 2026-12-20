@@ -1127,6 +1127,7 @@ private:
 				    a.selector_mask.IsEmpty() != b.selector_mask.IsEmpty() ||
 				    (!a.selector_mask.IsEmpty() &&
 				     !EquivalentValue(m_program, a.selector_mask, b.selector_mask)) ||
+				    a.heap_records != b.heap_records ||
 				    a.heap_count.IsEmpty() != b.heap_count.IsEmpty() ||
 				    (!a.heap_count.IsEmpty() &&
 				     !EquivalentValue(m_program, a.heap_count, b.heap_count)))
@@ -3372,6 +3373,10 @@ private:
 		indirect.table_immediate = table_immediate;
 		indirect.table_stride = table_stride;
 		indirect.workgroup_axis = WorkgroupAxis(key);
+		const bool samples_only =
+		    !sampler && std::ranges::all_of(handle.Uses(), [](const Use& use) {
+			    return use.user->GetOpcode() == ValueOpcode::ImageSampleRaw;
+		    });
 		if (indirect.workgroup_axis != UINT32_MAX && !plan.table_indexed) {
 			// The descriptor also supplies dimensions to shader arithmetic. Keep its reads;
 			// only the image handle is projected onto the bounded workgroup key.
@@ -3383,6 +3388,12 @@ private:
 			// Keep live descriptor payloads, but project descriptor-only SMEM onto
 			// the GPU key using the same plan as other indirect image reads.
 			plan.retain_reads |= table_source.dword_count == 4u;
+			if (indirect.selector->rows && samples_only && descriptor.dword_count == 8u &&
+			    table_source.dword_count == 4u && !plan.split_offsets &&
+			    ((table_offset | table_stride) & 3u) == 0u) {
+				indirect.heap_records = true;
+				plan.table_read       = plan.reads[0];
+			}
 		} else if (!sampler && !plan.table_indexed && table_source.dword_count == 4u &&
 		           MatchUniformizedMaterialKey(key, handle, indirect, material_source, MaterialKey::Heap)) {
 			// Preserve the heap's byte-offset key so runtime geometry can choose the
@@ -3438,10 +3449,6 @@ private:
 					}
 				}
 			}
-			const bool samples_only =
-			    !sampler && std::ranges::all_of(handle.Uses(), [](const Use& use) {
-				    return use.user->GetOpcode() == ValueOpcode::ImageSampleRaw;
-			    });
 			if (!indirect.key_count.IsEmpty() ||
 			    MatchUniformizedMaterialKey(key, handle, indirect, material_source,
 			                                MaterialKey::Global) ||

@@ -78,6 +78,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 // null. Entries of one kind specialize identically.
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value);
 bool     ImageHeapNeedsConversion(const ImageResource& root, const DescriptorValue& value);
+bool     ImageHeapDropsImage(const ImageResource& root, DescriptorValue value);
 // The sampled resource that root resolves entries of kind as; kind 0 gives the identity of
 // root's view of a heap.
 ImageResource ImageHeapResource(const ImageResource& root, uint32_t kind);

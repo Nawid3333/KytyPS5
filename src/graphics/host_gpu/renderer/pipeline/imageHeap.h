@@ -90,6 +90,7 @@ private:
 		ImageResource                root;
 		std::vector<uint32_t>        slots; // Plus a trailing null slot.
 		std::unordered_set<uint32_t> converted;
+		std::unordered_set<uint32_t> dropped;
 		std::vector<uint32_t>        kind_keys;
 		std::vector<DescriptorValue> kinds; // One representative per kind_keys entry.
 		std::unique_ptr<Buffer>      buffer;
