@@ -6,6 +6,7 @@
 #include "common/stringUtils.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/hostMemory.h"
+#include "graphics/host_gpu/renderer/treeTrace.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
@@ -296,6 +297,7 @@ void Init(GraphicContext& graphics) {
 	if (!g_enabled) {
 		return;
 	}
+	TreeTrace::Init(graphics);
 	if (graphics.amd_buffer_marker_enabled) {
 		CreateMarkerBuffer(graphics);
 	}
@@ -424,6 +426,7 @@ void Report(const char* where, vk::Result result, uint64_t known_gpu_tick) {
 		}
 	}
 	Write("[DEVLOST] ===== end =====\n");
+	TreeTrace::Report();
 }
 
 } // namespace Libs::Graphics::DeviceLossDiag

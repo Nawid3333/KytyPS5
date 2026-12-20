@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/treeTrace.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -80,6 +81,43 @@ static void NoteLossInputs(RenderContext& context, uint32_t id, const Program& p
 		                           context.GetBufferCache().HasGpuDirtyBytes(r.Base48(), size)};
 	}
 	DeviceLossDiag::NoteInputs(id, inputs);
+}
+
+template <typename Program>
+static bool BeginTreeTrace(RenderContext& context, const Program& program,
+                           const ShaderRecompiler::IR::ResourceSnapshot& resources,
+                           const PreparedBindings& bindings, uint64_t code_address,
+                           uint32_t loss_id, TreeTrace::Dispatch& dispatch,
+                           std::vector<TreeTrace::Binding>& tree_bindings) {
+	if (!TreeTrace::Watches(program.shader_hash)) {
+		return false;
+	}
+	dispatch.hash    = program.shader_hash;
+	dispatch.tick    = context.GetCommandScheduler().CurrentTick();
+	dispatch.loss_id = loss_id;
+	dispatch.sources.resize(bindings.buffer_sources.size());
+	for (const auto& resource: program.info.buffers) {
+		if (resource.descriptor_index >= dispatch.sources.size()) {
+			continue;
+		}
+		const auto& from = bindings.buffer_sources[resource.descriptor_index];
+		auto&       to   = dispatch.sources[resource.descriptor_index];
+		to.address       = from.address;
+		to.size          = from.size;
+		to.written       = to.written || resource.written;
+		to.gpu_dirty     = from.size != 0 &&
+		               context.GetBufferCache().HasGpuDirtyBytes(from.address, from.size);
+	}
+	TreeTrace::Begin(dispatch, code_address, resources.user_data);
+	for (size_t i = 0; i < bindings.buffers.size(); i++) {
+		const auto& info = bindings.buffers[i];
+		const auto  size = i < bindings.buffer_sources.size() ? bindings.buffer_sources[i].size : 0;
+		tree_bindings.push_back(!info.buffer || size == 0 || info.range < size
+		                            ? TreeTrace::Binding {}
+		                            : TreeTrace::Binding {info.buffer,
+		                                                  info.offset + info.range - size});
+	}
+	return true;
 }
 
 bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
@@ -537,6 +575,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	    sh_ctx.GetCs().cs_regs.data_addr, m_context.GetCommandScheduler().CurrentTick());
 	NoteLossInputs(m_context, diag_id, program, resources,
 	               {thread_group_x, thread_group_y, thread_group_z}, 0);
+	TreeTrace::Dispatch             tree_dispatch;
+	std::vector<TreeTrace::Binding> tree_bindings;
+	const bool tree_traced = BeginTreeTrace(m_context, program, resources, bindings,
+	                                        sh_ctx.GetCs().cs_regs.data_addr, diag_id,
+	                                        tree_dispatch, tree_bindings);
+	if (tree_traced) {
+		TreeTrace::CopyBefore(vk_buffer, tree_dispatch, tree_bindings);
+	}
 	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 		// A single guest wave per group can run in launch order without a device-wide
@@ -560,6 +606,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	// The removed host fence also ordered read-only dispatches before later writers.
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (tree_traced) {
+		TreeTrace::CopyAfter(vk_buffer, tree_dispatch, tree_bindings);
+	}
 	ResetBindings();
 }
 
@@ -621,11 +670,22 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	                                           program.shader_hash, cs_regs.cs_regs.data_addr,
 	                                           m_context.GetCommandScheduler().CurrentTick());
 	NoteLossInputs(m_context, diag_id, program, *input_info.stage.resources, {}, args_addr);
+	TreeTrace::Dispatch             tree_dispatch;
+	std::vector<TreeTrace::Binding> tree_bindings;
+	const bool tree_traced = BeginTreeTrace(m_context, program, *input_info.stage.resources,
+	                                        bindings, cs_regs.cs_regs.data_addr, diag_id,
+	                                        tree_dispatch, tree_bindings);
+	if (tree_traced) {
+		TreeTrace::CopyBefore(vk_buffer, tree_dispatch, tree_bindings);
+	}
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	DeviceLossDiag::End(vk_buffer, diag_id);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	m_context.GetBufferCache().RecordPendingWrites(program.has_address_writes);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (tree_traced) {
+		TreeTrace::CopyAfter(vk_buffer, tree_dispatch, tree_bindings);
+	}
 	ResetBindings();
 }
 
