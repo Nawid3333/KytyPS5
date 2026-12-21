@@ -51700,6 +51700,7 @@ GraphicsCase GraphicsClampNan(bool clamp) {
   test.user_data[1] = 0x7f800000u;
   test.user_data[2] = 0x3f800000u;
   test.has_user_data = true;
+  test.push_constants = {0u, 0x7f800000u, 0x3f800000u};
   return test;
 }
 
