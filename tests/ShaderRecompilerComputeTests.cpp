@@ -1614,6 +1614,7 @@ struct GraphicsCase {
   u32 width = 1;
   std::vector<u32> object_ids;
   std::vector<u32> gds_initial;
+  u32 wave_size = 64;
 };
 
 struct CompiledShader {
@@ -2143,6 +2144,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
 
   ShaderRecompiler::CompileOptions options;
   options.stage = ShaderType::Pixel;
+  options.wave_size = test.wave_size;
   options.profile = &Maintenance8Profile;
   options.dump_ir = false;
   options.input_info.pixel = &pixel_info;
@@ -50973,6 +50975,46 @@ GraphicsCase GraphicsDsAppendSkipsHelperLanes(bool consume) {
   return test;
 }
 
+// 32 triangles, each covering only the right pixel of its own quad: lane 0 of every quad, and so
+// lane 32 of a 64-lane host subgroup, is a helper lane. Every wave32 must still append for its live
+// lanes, so each covered pixel reads a counter value of at least the initial 10.
+GraphicsCase GraphicsWave32AppendInUpperHalf() {
+  using O = ShaderOpcode;
+
+  constexpr u32 QUADS = 32;
+  std::vector<u32> code;
+  AppendSMovLiteral(&code, 124, 0x100);
+  code.push_back(EncodeDs0(0x3e, 20, true));
+  code.push_back(EncodeDs1(1, 0, 0));
+  code.push_back(EncodeVopc(0xc3, InlineU32(10), 1));
+  AppendVMovLiteral(&code, 3, 0x3f800000u);
+  code.push_back(EncodeVop2(0x01, 4, InlineU32(0), 3));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 4, 4, 4));
+  AppendEnd(&code);
+
+  GraphicsCase test;
+  test.name = "GraphicsWave32AppendInUpperHalf";
+  test.fragment_code = std::move(code);
+  test.wave_size = 32;
+  test.width = QUADS * 2;
+  test.gds_initial = {0, 0, 0, 0, 0, 10};
+  const float pixel = 2.0f / static_cast<float>(test.width);
+  for (u32 quad = 0; quad < QUADS; quad++) {
+    const float left = -1.0f + pixel * static_cast<float>(quad * 2 + 1);
+    for (const auto &[x, y] : {std::pair{left, -1.0f}, std::pair{left + pixel, -1.0f},
+                               std::pair{left, 3.0f}}) {
+      test.vertices.insert(test.vertices.end(),
+                           {std::bit_cast<u32>(x), std::bit_cast<u32>(y), 0, 0, 0, 0});
+    }
+    test.expected_pixel.insert(test.expected_pixel.end(), 4, 0u);
+    test.expected_pixel.insert(test.expected_pixel.end(), 4, 0x3f800000u);
+  }
+  test.opcodes = {O::S_MOV_B32, O::DS_APPEND, O::V_CMP_LE_U32, O::V_MOV_B32, O::V_CNDMASK_B32,
+                  O::EXP, O::S_ENDPGM};
+  return test;
+}
+
 GraphicsCase GraphicsDsOrderedCountSkipsHelperLanes() {
   using O = ShaderOpcode;
 
@@ -51942,6 +51984,7 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsDsAddtidScratchExport(),
       GraphicsDsAppendSkipsHelperLanes(false),
       GraphicsDsAppendSkipsHelperLanes(true),
+      GraphicsWave32AppendInUpperHalf(),
       GraphicsDsOrderedCountSkipsHelperLanes(),
       GraphicsDirectSgprPushConstantExport(),
       GraphicsInlineSrtScalarPromotionExport(),
@@ -59300,6 +59343,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     RunGraphicsCase(&vulkan, GraphicsDsAppendSkipsHelperLanes(false));
     RunGraphicsCase(&vulkan, GraphicsDsAppendSkipsHelperLanes(true));
+    RunGraphicsCase(&vulkan, GraphicsWave32AppendInUpperHalf());
     RunGraphicsCase(&vulkan, GraphicsDsOrderedCountSkipsHelperLanes());
     return 0;
   }
