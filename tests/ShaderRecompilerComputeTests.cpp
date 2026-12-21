@@ -7,6 +7,7 @@
 #include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/subsystems.h"
+#include "common/nanProbe.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
@@ -24677,12 +24678,41 @@ public:
     using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
     const bool uses_gds = !test.gds_initial.empty();
     const auto gds_bit = uint64_t{1} << static_cast<u32>(Kind::Gds);
-    Require(test.name, "graphics", fragment_bind.descriptor_mask == (uses_gds ? gds_bit : 0u),
+    const bool probes_nan = Common::NanProbe::Enabled();
+    const auto bda_bits   = uint64_t{1} << static_cast<u32>(Kind::BdaPagetable) |
+                          uint64_t{1} << static_cast<u32>(Kind::FaultBuffer);
+    Require(test.name, "graphics",
+            fragment_bind.descriptor_mask == (uses_gds ? gds_bit : probes_nan ? bda_bits : 0u),
             "a graphics case binds GDS only, and only with initial GDS data");
     Buffer gds_buffer;
     vk::DescriptorBufferInfo gds_info{};
     vk::WriteDescriptorSet gds_write{};
     vk::DescriptorSetLayout descriptor_layout = nullptr;
+    Buffer fault_bits;
+    vk::DescriptorBufferInfo fault_info{};
+    std::array<vk::WriteDescriptorSet, 2> bda_writes{};
+    if (probes_nan) {
+      fault_bits = CreateStorageBuffer(test.name, {}, Common::NanProbe::PAGES / 32u);
+      fault_info = {fault_bits.buffer, 0, fault_bits.size};
+      std::array<vk::DescriptorSetLayoutBinding, 2> bindings{};
+      constexpr std::array kinds{Kind::BdaPagetable, Kind::FaultBuffer};
+      for (size_t i = 0; i < kinds.size(); i++) {
+        bindings[i] = vk::DescriptorSetLayoutBinding{
+            ShaderRecompiler::IR::NativeBinding(ShaderType::Pixel, kinds[i]),
+            vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eFragment};
+        bda_writes[i].dstBinding = bindings[i].binding;
+        bda_writes[i].descriptorCount = 1;
+        bda_writes[i].descriptorType = vk::DescriptorType::eStorageBuffer;
+        bda_writes[i].pBufferInfo = &fault_info;
+      }
+      vk::DescriptorSetLayoutCreateInfo layout_info{};
+      layout_info.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+      layout_info.bindingCount = static_cast<u32>(bindings.size());
+      layout_info.pBindings = bindings.data();
+      RequireVk(test.name, "graphics",
+                m_device.createDescriptorSetLayout(&layout_info, nullptr, &descriptor_layout),
+                "vkCreateDescriptorSetLayout");
+    }
     if (uses_gds) {
       gds_buffer = CreateStorageBuffer(test.name, test.gds_initial, test.gds_initial.size());
       gds_info = {gds_buffer.buffer, 0, gds_buffer.size};
@@ -24706,7 +24736,7 @@ public:
 
     vk::PipelineLayoutCreateInfo pipeline_layout_info{};
     pipeline_layout_info.sType = vk::StructureType::ePipelineLayoutCreateInfo;
-    pipeline_layout_info.setLayoutCount = uses_gds ? 1u : 0u;
+    pipeline_layout_info.setLayoutCount = uses_gds || probes_nan ? 1u : 0u;
     pipeline_layout_info.pSetLayouts = &descriptor_layout;
     pipeline_layout_info.pushConstantRangeCount =
         push_constant_range.size != 0 ? 1u : 0u;
@@ -24868,6 +24898,9 @@ public:
         cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, pipeline_layout, 0, 1,
                                  &gds_write);
       }
+      if (probes_nan) {
+        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, pipeline_layout, 0, bda_writes);
+      }
       if (push_constant_range.size != 0) {
         ShaderRecompiler::IR::PushData push_data;
         if (object_id) {
@@ -24896,6 +24929,18 @@ public:
     m_device.destroyPipeline(pipeline, nullptr);
     m_device.destroyPipelineLayout(pipeline_layout, nullptr);
     m_device.destroyDescriptorSetLayout(descriptor_layout, nullptr);
+    if (probes_nan) {
+      const auto words = ReadBuffer(test.name, fault_bits, Common::NanProbe::PAGES / 32u);
+      const auto set = [&](bool infinity) {
+        const auto page = Common::NanProbe::ShaderPage(fragment.program.shader_hash, infinity);
+        return (words[page / 32u] >> (page % 32u) & 1u) != 0u;
+      };
+      u32 bits = 0;
+      for (const auto word : words) bits += std::popcount(word);
+      Require(test.name, "graphics", set(false) && set(true) && bits == 2u,
+              "the NaN probe did not set exactly its NaN and its infinity bit");
+      DestroyBuffer(&fault_bits);
+    }
     DestroyBuffer(&gds_buffer);
     m_device.destroyShaderModule(fragment_module, nullptr);
     m_device.destroyShaderModule(vertex_module, nullptr);
@@ -51603,6 +51648,22 @@ GraphicsCase GraphicsFlatInterpolatorExport() {
   return test;
 }
 
+// [LAB] With the NaN probe on, a NaN export writes 0; the infinity and the number stay.
+GraphicsCase GraphicsNanProbeExport() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  AppendVMovLiteral(&code, 1, 0x7fc00000u);
+  AppendVMovLiteral(&code, 2, 0x7f800000u);
+  AppendVMovLiteral(&code, 3, 0x3f000000u);
+  AppendVMovLiteral(&code, 4, 0xff800001u);
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(1, 2, 3, 4));
+  AppendEnd(&code);
+  return {"GraphicsNanProbeExport", code, {0u, 0x7f800000u, 0x3f000000u, 0u},
+          {O::V_MOV_B32, O::EXP, O::S_ENDPGM}};
+}
+
 GraphicsCase GraphicsDsAddtidScratchExport() {
   using O = ShaderOpcode;
 
@@ -60215,6 +60276,12 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--packed-integer-neg-only") == 0) {
     VulkanHarness vulkan;
     RunCase(&vulkan, Vop3pIntegerNegationCapturedAndSelectedHalves());
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--nan-probe-only") == 0) {
+    VulkanHarness vulkan;
+    Common::NanProbe::g_enabled = true;
+    RunGraphicsCase(&vulkan, GraphicsNanProbeExport());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--helper-lanes-only") == 0) {

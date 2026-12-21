@@ -1,3 +1,4 @@
+#include "common/nanProbe.h"
 #include "common/fidelityCensus.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
@@ -968,8 +969,11 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				const auto& dimension_info = ImageDimensionInfoFor(candidate.dimension);
 				const auto sample = dimension_info.multisampled != 0u
 				    ? AddressU32(ctx, mem, *address, dimension_info.coordinate_components) : 0u;
-				const auto texel = StoreTexel(ctx, selected, ctx.Arg(inst, 2),
-				    candidate.numeric_class == Prospero::TextureNumericClass::Uint);
+				const bool integer = candidate.numeric_class == Prospero::TextureNumericClass::Uint;
+				auto       texel   = StoreTexel(ctx, selected, ctx.Arg(inst, 2), integer);
+				if (Common::NanProbe::Enabled() && !integer) {
+					texel = EmitScrubNan(state, texel);
+				}
 				EmitStorageImageWrite(state, resource, mip_lod, coord, texel, array_index, sample);
 			});
 		});

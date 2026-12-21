@@ -1,5 +1,6 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include "common/nanProbe.h"
 #include "common/fidelityCensus.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
@@ -1355,6 +1356,40 @@ void DefineIndirectBufferFormats(ValueEmitContext& ctx) {
 }
 
 } // namespace
+
+uint32_t EmitScrubNan(EmitterState& state, uint32_t value) {
+	const auto f32x4 = TypeF32Vector(state, 4);
+	const auto raw   = Unary(state, spv::OpBitcast, TypeU32Vector(state, 4), value);
+	auto       nan   = ConstantBool(state, false);
+	auto       inf   = ConstantBool(state, false);
+	uint32_t   words[4];
+	for (uint32_t component = 0; component < 4u; component++) {
+		const auto word = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, raw, component);
+		const auto magnitude = Binary(state, spv::OpBitwiseAnd, TypeU32(state), word,
+		                              ConstantU32(state, 0x7fffffffu));
+		const auto is_nan = Binary(state, spv::OpUGreaterThan, TypeBool(state), magnitude,
+		                           ConstantU32(state, 0x7f800000u));
+		const auto is_inf = Binary(state, spv::OpIEqual, TypeBool(state), magnitude,
+		                           ConstantU32(state, 0x7f800000u));
+		nan               = Binary(state, spv::OpLogicalOr, TypeBool(state), nan, is_nan);
+		inf               = Binary(state, spv::OpLogicalOr, TypeBool(state), inf, is_inf);
+		words[component]  = Select(state, TypeU32(state), is_nan, ConstantU32(state, 0), word);
+	}
+	if (state.fault_buffer_variable != 0) {
+		const auto hash = state.program.shader_hash;
+		EmitIfCondition(state, nan, [&] {
+			RecordBdaFault(state, ConstantU32(state, Common::NanProbe::ShaderPage(hash, false)));
+		});
+		EmitIfCondition(state, inf, [&] {
+			RecordBdaFault(state, ConstantU32(state, Common::NanProbe::ShaderPage(hash, true)));
+		});
+	}
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, words[0],
+	                          words[1], words[2], words[3]);
+	return Unary(state, spv::OpBitcast, f32x4, result);
+}
 
 uint32_t GetBdaPointer(EmitterState& state, uint32_t address) {
 	const auto result = state.builder.AllocateId();

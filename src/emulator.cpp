@@ -1,5 +1,6 @@
 #include "emulator.h"
 
+#include "common/nanProbe.h"
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
@@ -99,6 +100,9 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	subsystems.Initialize<Config::Lifecycle>();
 	Config::Load(cfg);
 	subsystems.Initialize<Log::Lifecycle>();
+	Common::NanProbe::g_enabled = true;
+	Log::WriteToConsoleAndLog(
+	    "[LAB] pixel exports and compute image writes replace NaN by 0 in this test build\n");
 
 	if (Common::File::IsFileExisting(param_json)) {
 		Loader::SystemContentLoadParamSfo(param_json);

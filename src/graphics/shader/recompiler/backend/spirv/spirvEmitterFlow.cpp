@@ -1,5 +1,6 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include "common/nanProbe.h"
 #include "common/fidelityCensus.h"
 #include "common/logging/log.h"
 
@@ -617,6 +618,10 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto vector_type = MrtOutputMode(state, exp) != 0u ? MrtOutputType(state, exp.index)
 		                                                         : TypeF32Vector(state, 4);
 		auto       value       = ExportVector(ctx, data, exp, vector_type);
+		if (Common::NanProbe::Enabled() && state.program.stage == ShaderType::Pixel &&
+		    exp.kind == IR::ExportTargetKind::Mrt && vector_type == TypeF32Vector(state, 4)) {
+			value = EmitScrubNan(state, value);
+		}
 		if (state.program.stage == ShaderType::Pixel && exp.kind == IR::ExportTargetKind::Mrt &&
 		    exp.index == 0 && vector_type == TypeF32Vector(state, 4) &&
 		    state.input_info.pixel->alpha_blend_source != ShaderAlphaBlendSource::None) {

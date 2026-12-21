@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 
+#include "common/nanProbe.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -289,6 +290,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 		}
 	}
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
+	Common::NanProbe::Know(stage, key.hash);
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
 	auto& module = program.modules.emplace_back(ShaderModule {
 	    .id             = id,

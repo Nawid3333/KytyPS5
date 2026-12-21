@@ -1,5 +1,6 @@
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 
+#include "common/nanProbe.h"
 #include "common/assert.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
@@ -620,6 +621,16 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	                           std::ranges::any_of(info.images, uses_mapping) ||
 	                           std::ranges::any_of(info.samplers, uses_mapping);
 	info.uses_image_heap = std::ranges::any_of(info.images, &ImageResource::heap);
+	if (Common::NanProbe::Enabled()) {
+		// [LAB] The probe reports through the fault bitmap.
+		info.uses_dma |=
+		    program.stage == ShaderType::Pixel ||
+		    std::ranges::any_of(program.blocks, [](const Block* block) {
+			    return std::ranges::any_of(*block, [](const Inst& inst) {
+				    return inst.GetOpcode() == ValueOpcode::ImageWrite;
+			    });
+		    });
+	}
 	switch (program.stage) {
 		case ShaderType::Vertex:
 		case ShaderType::Local: CollectVertexInputs(input_info.vertex, info, inputs.components); break;

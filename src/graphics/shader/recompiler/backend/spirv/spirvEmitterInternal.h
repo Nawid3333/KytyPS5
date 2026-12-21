@@ -326,6 +326,8 @@ uint32_t MrtOutputType(EmitterState& state, uint32_t index);
 uint32_t ConstantU32(EmitterState& state, uint32_t value);
 
 uint32_t EmitSubgroupLocalInvocationId(EmitterState& state);
+// [LAB] A float vector with its NaN components replaced by 0; NaN and infinity are reported.
+uint32_t EmitScrubNan(EmitterState& state, uint32_t value);
 
 [[noreturn]] void ExitDescriptorBindingFailure(const EmitterState&       state,
                                                IR::DescriptorBindingKind kind, uint32_t resource,

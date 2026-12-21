@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/deviceLossDiag.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 
+#include "common/nanProbe.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "gpu_tiler_shaders/fault_buffer_process_spv.h"
@@ -19,6 +20,8 @@
 namespace Libs::Graphics {
 
 namespace {
+
+static_assert(Common::NanProbe::PAGES == BufferCache::CACHING_NUMPAGES);
 
 constexpr size_t MaxPageFaults    = 1024;
 constexpr size_t PageFaultAreaSize = MaxPageFaults * sizeof(uint64_t);
@@ -129,6 +132,9 @@ void FaultManager::ProcessFaultBuffer() {
 		const auto count = std::min<uint64_t>(faults[0], MaxPageFaults - 1);
 		m_unreported_pages = faults[0] > count;
 		for (uint32_t index = 1; index <= count; ++index) {
+			if (Common::NanProbe::Report(faults[index] >> BufferCache::CACHING_PAGEBITS)) {
+				continue;
+			}
 			const auto address = BufferCache::GuestAddress(faults[index]);
 			if (m_buffer_cache.MarkBdaAccess(address)) {
 				continue;
