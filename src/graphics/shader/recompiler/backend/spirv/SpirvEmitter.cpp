@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 
 #include "common/assert.h"
+#include "common/fidelityCensus.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
@@ -45,6 +46,10 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	        ? 2u
 	        : 1u;
 	state.host_subgroup_32 = workgroup != nullptr && workgroup->host_subgroup_size == 32u;
+	if (program.wave_size == 32u && !state.host_subgroup_32 && program.stage != ShaderType::Compute &&
+	    (program.info.subgroup_local_invocation_id || program.info.subgroup_ballot)) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::Wave32LaneHalf);
+	}
 	DefineModule(state);
 	EmitProgram(state);
 	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,
