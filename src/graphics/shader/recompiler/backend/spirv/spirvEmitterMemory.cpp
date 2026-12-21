@@ -79,7 +79,7 @@ BufferAddress CalculateBufferAddress(EmitterState& state, uint32_t index, uint32
 
 uint32_t BufferLane(EmitterState& state) {
 	return Binary(state, spv::OpBitwiseAnd, TypeU32(state), EmitSubgroupLocalInvocationId(state),
-	              ConstantU32(state, 63));
+	              ConstantU32(state, state.program.wave_size - 1u));
 }
 
 uint32_t BufferByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem) {
@@ -1586,8 +1586,10 @@ uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto count = Binary(state, spv::OpIAdd, TypeU32(state),
 	                          Unary(state, spv::OpBitCount, TypeU32(state), low),
 	                          Unary(state, spv::OpBitCount, TypeU32(state), high));
+	// On a 64-lane host FirstLane reads word 1 for lanes 32-63: the EXEC_LO of their own wave32.
+	const auto upper = state.program.wave_size == 32u ? low : high;
 	const auto mask  = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), mask, low, high,
+	state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), mask, low, upper,
 	                          ConstantU32(state, 0), ConstantU32(state, 0));
 	const auto first = ctx.FirstLane(mask);
 	const auto source_lane =

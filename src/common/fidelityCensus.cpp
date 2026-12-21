@@ -23,7 +23,7 @@ constexpr std::array<std::string_view, static_cast<size_t>(Path::Count)> NAMES {
     "pssr-linear",       "lod-stats-placeholder", "late-z-storage",
     "mesh-restart-ignored", "struct-offset-past-stride",
     "htile-fill-not-clear", "htile-part-fill", "htile-tile-writes", "htile-read", "htile-copied-over",
-    "htile-set-before-depth",
+    "htile-set-before-depth", "wave32-lane-half",
 };
 
 thread_local std::string_view g_stage = "none";
