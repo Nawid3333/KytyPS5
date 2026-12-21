@@ -370,6 +370,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		ShaderModule* module = nullptr;
 		t_lookup_work        = {};
 		const auto lab_begin = SpeedLog::PhaseTime(SpeedLog::Phase::ShaderResources);
+		ShaderRecompiler::IR::LookupSteps::Begin();
 		if (cached.call_source) {
 			source_changed = cached.RefreshCallSource(runtime);
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
@@ -383,6 +384,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			t_lookup_work.entries  = found.buffers.size() + found.images.size() + found.samplers.size() -
 			                         info.buffers.size() - info.images.size() - info.samplers.size();
 			t_lookup_work.variants = cached.modules.size();
+			t_lookup_work.steps    = ShaderRecompiler::IR::LookupSteps::End();
 			SpeedLog::ShaderLookup(params.hash, lab_end - lab_begin, t_lookup_work);
 		}
 		if (module != nullptr) return bind(*module);

@@ -178,6 +178,29 @@ std::string TakePhases(double seconds) {
 	return text + "\n";
 }
 
+constexpr size_t STEPS = static_cast<size_t>(ShaderRecompiler::IR::LookupSteps::Step::Count);
+constexpr std::array<const char*, STEPS> STEP_NAMES {"variants", "walk", "resources", "tables", "heap", "specialization"};
+
+// CPU cycles per nanosecond, from the first call on.
+double CyclesPerNanosecond() {
+	static const auto     begin  = Clock::now();
+	static const uint64_t cycles = __rdtsc();
+	const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
+	return elapsed <= 0 ? 0.0 : static_cast<double>(__rdtsc() - cycles) / static_cast<double>(elapsed);
+}
+
+// The steps by time; waits for the GPU inside a step count here.
+std::string StepText(const std::array<uint64_t, STEPS>& cycles, double divisor) {
+	std::array<std::pair<uint64_t, const char*>, STEPS> steps;
+	for (size_t i = 0; i < STEPS; i++) steps[i] = {cycles[i], STEP_NAMES[i]};
+	std::ranges::sort(steps, std::greater {});
+	std::string text;
+	for (const auto& [value, name]: steps) {
+		text += fmt::format("{}{} {:.1f}", text.empty() ? "" : ", ", name, static_cast<double>(value) / divisor);
+	}
+	return text;
+}
+
 struct Lookup {
 	std::atomic<uint64_t> shader      = 0;
 	std::atomic<uint64_t> count       = 0;
@@ -186,6 +209,10 @@ struct Lookup {
 	std::atomic<uint64_t> bytes       = 0;
 	std::atomic<uint64_t> entries     = 0;
 	std::atomic<uint64_t> variants    = 0;
+	std::array<std::atomic<uint64_t>, STEPS> cycles {};
+	std::atomic<uint64_t> heap_bytes  = 0;
+	std::atomic<uint64_t> heap_probes = 0;
+	std::atomic<uint64_t> mapping     = 0;
 };
 
 constexpr size_t LOOKUP_SLOTS  = 8192;
@@ -204,32 +231,44 @@ std::string TakeLookups(double seconds) {
 	std::vector<Shown> shown;
 	uint64_t           total = 0;
 	uint64_t           count = 0;
+	std::array<uint64_t, STEPS> all_steps {};
 	for (auto& lookup: g_lookups) {
-		const Shown taken {lookup.shader.load(), lookup.count.exchange(0),
+		Shown taken {lookup.shader.load(), lookup.count.exchange(0),
 		                   lookup.nanoseconds.exchange(0),
 		                   {lookup.reads.exchange(0), lookup.bytes.exchange(0),
 		                    lookup.entries.exchange(0), lookup.variants.load()}};
+		auto& steps = taken.work.steps;
+		for (size_t i = 0; i < STEPS; i++) steps.cycles[i] = lookup.cycles[i].exchange(0);
+		steps.heap_bytes    = lookup.heap_bytes.exchange(0);
+		steps.heap_probes   = lookup.heap_probes.exchange(0);
+		steps.mapping_words = lookup.mapping.exchange(0);
 		if (taken.count != 0) {
 			shown.push_back(taken);
 			total += taken.nanoseconds;
+			for (size_t i = 0; i < STEPS; i++) all_steps[i] += steps.cycles[i];
 			count += taken.count;
 		}
 	}
 	std::ranges::sort(shown, std::greater {}, &Shown::nanoseconds);
+	const double cycles_per_ns = std::max(CyclesPerNanosecond(), 0.001);
 	std::string text = fmt::format("[SPEED]   shader resources by shader, per second: reading tables {:.0f} ms "
 	                               "for {:.0f} lookups of {} shaders",
 	                               static_cast<double>(total) * 1e-6 / seconds,
 	                               static_cast<double>(count) / seconds, shown.size());
+	text += fmt::format(" (ms by step: {})", StepText(all_steps, cycles_per_ns * 1e6 * seconds));
 	shown.resize(std::min(shown.size(), SHOWN_LOOKUPS));
 	for (const auto& lookup: shown) {
 		const auto each = [&](uint64_t value) {
 			return static_cast<double>(value) / static_cast<double>(lookup.count);
 		};
 		text += fmt::format(", {:016x} {:.1f} ms in {:.0f} (each {:.1f} reads, {:.2f} KB, "
-		                    "{:.1f} table entries; {} variants)",
+		                    "{:.1f} table entries, {:.0f} mapping words, heap {:.2f} KB {:.0f} probes; us: {}; {} variants)",
 		                    lookup.shader, static_cast<double>(lookup.nanoseconds) * 1e-6 / seconds,
 		                    static_cast<double>(lookup.count) / seconds, each(lookup.work.reads),
 		                    each(lookup.work.bytes) / 1024.0, each(lookup.work.entries),
+		                    each(lookup.work.steps.mapping_words), each(lookup.work.steps.heap_bytes) / 1024.0,
+		                    each(lookup.work.steps.heap_probes),
+		                    StepText(lookup.work.steps.cycles, cycles_per_ns * 1e3 * static_cast<double>(lookup.count)),
 		                    lookup.work.variants);
 	}
 	return text + "\n";
@@ -354,6 +393,12 @@ void ShaderLookup(uint64_t shader, uint64_t nanoseconds, const LookupWork& work)
 			lookup.bytes.fetch_add(work.bytes, std::memory_order_relaxed);
 			lookup.entries.fetch_add(work.entries, std::memory_order_relaxed);
 			lookup.variants.store(work.variants, std::memory_order_relaxed);
+			for (size_t i = 0; i < STEPS; i++) {
+				lookup.cycles[i].fetch_add(work.steps.cycles[i], std::memory_order_relaxed);
+			}
+			lookup.heap_bytes.fetch_add(work.steps.heap_bytes, std::memory_order_relaxed);
+			lookup.heap_probes.fetch_add(work.steps.heap_probes, std::memory_order_relaxed);
+			lookup.mapping.fetch_add(work.steps.mapping_words, std::memory_order_relaxed);
 			return;
 		}
 	}

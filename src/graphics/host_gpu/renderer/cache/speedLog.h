@@ -3,6 +3,7 @@
 
 #include "graphics/host_gpu/renderer/cache/speedPhase.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
+#include "graphics/shader/recompiler/ir/passes/LookupSteps.h"
 
 #include <cstdint>
 #include <utility>
@@ -57,6 +58,7 @@ struct LookupWork {
 	uint64_t bytes    = 0;
 	uint64_t entries  = 0;
 	uint64_t variants = 0;
+	ShaderRecompiler::IR::LookupSteps::Work steps;
 };
 
 void ShaderLookup(uint64_t shader, uint64_t nanoseconds, const LookupWork& work);
