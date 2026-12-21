@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/fidelityCensus.h"
+#include "common/shaderFinder.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -525,7 +526,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	if (tree_traced) {
 		TreeTrace::CopyBefore(vk_buffer, tree_dispatch, tree_bindings);
 	}
-	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
+	const bool left_out = Common::ShaderFinder::Get().LeavesOut(false, program.shader_hash);
+	if (left_out) {
+		// The dispatch's state stays recorded.
+	} else if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 		// A single guest wave per group can run in launch order without a device-wide
 		// spinlock. Keep the guest workgroup IDs when splitting the dispatch.
@@ -620,7 +624,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (tree_traced) {
 		TreeTrace::CopyBefore(vk_buffer, tree_dispatch, tree_bindings);
 	}
-	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	if (!Common::ShaderFinder::Get().LeavesOut(false, program.shader_hash)) {
+		vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	}
 	DeviceLossDiag::End(vk_buffer, diag_id);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	m_context.GetBufferCache().RecordPendingWrites(program.has_address_writes);

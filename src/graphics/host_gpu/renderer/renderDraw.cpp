@@ -8,6 +8,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/fidelityCensus.h"
+#include "common/shaderFinder.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -1247,7 +1248,12 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	    vk_buffer, diag_kind, vertex_stages.back().stage.module->info.shader_hash,
 	    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0,
 	    m_context.GetCommandScheduler().CurrentTick());
-	if (mesh_task) {
+	const bool    left_out  = state.ps_active &&
+	                      Common::ShaderFinder::Get().LeavesOut(
+	                          true, state.ps_input_info.stage.module->info.shader_hash);
+	if (left_out) {
+		// The draw's state stays recorded.
+	} else if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {
 		vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);

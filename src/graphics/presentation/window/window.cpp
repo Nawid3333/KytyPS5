@@ -6,6 +6,7 @@
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/shaderFinder.h"
 #include "common/stringUtils.h"
 #include "common/systemInfo.h"
 #include "common/threads.h"
@@ -487,6 +488,19 @@ void WindowContext::ProcessEvent(double time_s) {
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
 		switch (event->key.key) {
+			case SDLK_F3:
+			case SDLK_F4:
+				if (pressed) {
+					Common::ShaderFinder::Get().Step(event->key.key == SDLK_F4);
+				}
+				return;
+			case SDLK_F5:
+				if (pressed && (event->key.mod & SDL_KMOD_SHIFT) != 0) {
+					Common::ShaderFinder::Get().End();
+				} else if (pressed) {
+					Common::ShaderFinder::Get().StartOrPause();
+				}
+				return;
 			case SDLK_F7:
 				if (pressed) {
 					HostInputToggleMouseToJoystick();
@@ -980,7 +994,8 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
 
 	const auto* device_name = graphic_ctx.GetPhysicalDeviceProperties().deviceName.data();
 	auto text = fmt::format(
-	    "[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {:.0f}", KYTY_BUILD_LABEL, build_type,
+	    "{}[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {:.0f}",
+	    Common::ShaderFinder::Get().Update(), KYTY_BUILD_LABEL, build_type,
 	    (has_title ? title : ""), (has_title ? ", " : ""), (has_title_id ? title_id : ""),
 	    (has_title_id ? ", " : ""), (has_app_ver ? app_ver : ""), (has_app_ver ? " " : ""),
 	    device_name, processor_name, frame_num, current_fps);
