@@ -746,6 +746,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		} else if (DecodeBufferDescriptor(table_value, table)) {
 			table_base = table.Base48();
 			table_size = table.GetSize();
+			if (table_size < sizeof(uint32_t) && !indirect.pointer_table) {
+				descriptors[resource_index] = {.dword_count = dword_count};
+				return true;
+			}
 		} else {
 			return false;
 		}

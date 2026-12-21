@@ -5163,6 +5163,16 @@ void TestCountedRowImageSelector() {
         "an actively selected malformed material descriptor was suppressed");
   at(KeyBase) = 2u;
   check({2u});
+  user_data[10] = 0u;
+  memory.watched_address = KeyBase;
+  memory.watched_reads = 0u;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) && memory.watched_reads == 0u &&
+            snapshot.images.size() == 1u && snapshot.images[0].dword_count == 8u &&
+            std::ranges::all_of(snapshot.images[0].dwords, [](uint32_t word) { return word == 0u; }) &&
+            specialization.images[0].indirect_root == ImageResource::NoIndirectImage,
+        "a table without records read its key list or kept an image");
+  user_data[10] = 4u;
+  check({2u});
   for (const auto fail : {CountBase, KeyBase}) {
     memory.fail_address = fail;
     Check(!MaterializeResources(plan, runtime, snapshot, specialization),
