@@ -31,7 +31,7 @@ constexpr size_t PageFaultAreaSize = MaxPageFaults * sizeof(uint64_t);
 FaultManager::FaultManager(GraphicContext& graphics, CommandScheduler& scheduler,
                            BufferCache& buffer_cache)
     : m_graphics(graphics), m_scheduler(scheduler), m_buffer_cache(buffer_cache),
-      m_fault_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
+      m_fault_buffer(graphics, scheduler, MemoryUsage::Download, 0, AllFlags,
                      BufferCache::CACHING_NUMPAGES / 8),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 0, AllFlags,
                         MaxPendingFaults * PageFaultAreaSize) {
@@ -68,6 +68,12 @@ FaultManager::~FaultManager() {
 	m_graphics.device.destroyPipeline(m_fault_process_pipeline, nullptr);
 	m_graphics.device.destroyPipelineLayout(m_fault_process_pipeline_layout, nullptr);
 	m_graphics.device.destroyDescriptorSetLayout(m_fault_process_desc_layout, nullptr);
+}
+
+std::span<const uint32_t> FaultManager::FaultWords() {
+	m_fault_buffer.Invalidate(0, m_fault_buffer.Size());
+	return {reinterpret_cast<const uint32_t*>(m_fault_buffer.Mapped().data()),
+	        static_cast<size_t>(m_fault_buffer.Size() / sizeof(uint32_t))};
 }
 
 void FaultManager::ProcessFaultBuffer() {

@@ -5,6 +5,7 @@
 #include "common/debugCounters.h"
 #include "common/fidelityCensus.h"
 #include "common/logging/log.h"
+#include "common/nanProbe.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -17,8 +18,10 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <bit>
 #include <cinttypes>
 #include <cstring>
+#include <fmt/format.h>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -1042,6 +1045,48 @@ void BufferCache::RunGarbageCollector() {
 
 void BufferCache::ProcessFaultBuffer() {
 	m_fault_manager.ProcessFaultBuffer();
+}
+
+void BufferCache::ReportFaults() {
+	constexpr size_t MaxRanges = 200;
+
+	struct Range {
+		uint64_t    first = 0;
+		uint64_t    pages = 0;
+		const char* state = nullptr;
+	};
+	std::vector<Range> ranges;
+	uint64_t           total = 0;
+	const auto         words = m_fault_manager.FaultWords();
+	for (size_t index = 0; index < words.size(); ++index) {
+		for (auto word = words[index]; word != 0; word &= word - 1) {
+			const uint64_t page = index * 32u + static_cast<uint32_t>(std::countr_zero(word));
+			if (Common::NanProbe::Report(page)) {
+				continue;
+			}
+			const auto  address = GuestAddress(page << CACHING_PAGEBITS);
+			const auto* owner   = m_page_table.Find(address >> PageTable::kPageBits);
+			const auto  offset  = LibKernel::Memory::BackingOffset(address);
+			const char* state   = owner != nullptr && *owner ? "a buffer has it"
+			                      : !offset                  ? "zeros, the game has no memory there"
+			                                                 : m_guest_memory.Describe(*offset);
+			++total;
+			if (!ranges.empty() && ranges.back().state == state &&
+			    ranges.back().first + ranges.back().pages * CACHING_PAGESIZE == address) {
+				++ranges.back().pages;
+			} else {
+				ranges.push_back({address, 1, state});
+			}
+		}
+	}
+	Log::WriteToConsoleAndLog(
+	    fmt::format("[INPLACE] {}\n[INPLACE] {} pages reported in {} ranges\n",
+	                m_guest_memory.Summary(), total, ranges.size()));
+	for (size_t index = 0; index < std::min(ranges.size(), MaxRanges); ++index) {
+		Log::WriteToConsoleAndLog(fmt::format("[INPLACE] 0x{:016x} {} pages: {}\n",
+		                                      ranges[index].first, ranges[index].pages,
+		                                      ranges[index].state));
+	}
 }
 
 void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {

@@ -1,6 +1,9 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
 #include "common/nanProbe.h"
+
+#include <fmt/format.h>
+#include <string>
 #include "common/fidelityCensus.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
@@ -1389,6 +1392,94 @@ uint32_t EmitScrubNan(EmitterState& state, uint32_t value) {
 	state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, words[0],
 	                          words[1], words[2], words[3]);
 	return Unary(state, spv::OpBitcast, f32x4, result);
+}
+
+// The kind of an operand as Common::NanProbe names it.
+uint32_t OperandKind(EmitterState& state, uint32_t bits) {
+	const auto u32       = TypeU32(state);
+	const auto boolean   = TypeBool(state);
+	const auto magnitude = Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x7fffffffu));
+	const auto sign = Binary(state, spv::OpShiftRightLogical, u32, bits, ConstantU32(state, 31u));
+	const auto pick = [&](uint32_t condition, uint32_t kind, uint32_t otherwise) {
+		return Select(state, u32, condition,
+		              Binary(state, spv::OpIAdd, u32, ConstantU32(state, kind), sign), otherwise);
+	};
+	const auto infinity = ConstantU32(state, 0x7f800000u);
+	auto       kind     = Binary(state, spv::OpIAdd, u32, ConstantU32(state, 2u), sign);
+	kind = pick(Binary(state, spv::OpIEqual, boolean, magnitude, ConstantU32(state, 0u)), 0u, kind);
+	kind = pick(Binary(state, spv::OpIEqual, boolean, magnitude, infinity), 4u, kind);
+	return Select(state, u32, Binary(state, spv::OpUGreaterThan, boolean, magnitude, infinity),
+	              ConstantU32(state, 6u), kind);
+}
+
+void EmitNanOrigin(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto& state = ctx.state;
+	if (state.program.shader_hash != Common::NanProbe::g_traced_shader ||
+	    state.fault_buffer_variable == 0 || !Common::NanProbe::Enabled() ||
+	    inst.GetType() != IR::Type::F32 || inst.NumArgs() == 0u) {
+		return;
+	}
+	using Op      = IR::ValueOpcode;
+	const auto op = inst.GetOpcode();
+	if (op == Op::SelectF32 || op == Op::Identity || op == Op::Phi || op == Op::FPNeg32 ||
+	    op == Op::FPAbs32) {
+		return;
+	}
+	if (op == Op::BitCastF32U32) {
+		const auto* source = inst.Arg(0).ResolveInstruction();
+		if (source == nullptr || source->GetOpcode() == Op::BitCastU32F32 ||
+		    source->GetOpcode() == Op::Phi || source->GetOpcode() == Op::SelectU32) {
+			return;
+		}
+	}
+	const auto u32     = TypeU32(state);
+	const auto boolean = TypeBool(state);
+	const auto bits_of = [&](uint32_t value) { return Unary(state, spv::OpBitcast, u32, value); };
+	const auto is_nan  = [&](uint32_t bits) {
+		return Binary(state, spv::OpUGreaterThan, boolean,
+		              Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x7fffffffu)),
+		              ConstantU32(state, 0x7f800000u));
+	};
+	std::string text = fmt::format("{} at block 0x{:x} (", IR::ValueOpcodeName(op),
+	                               state.current_block != nullptr ? state.current_block->start_pc : 0u);
+	auto        made = is_nan(bits_of(ctx.Def(IR::Value(const_cast<IR::Inst*>(&inst)))));
+	std::vector<uint32_t> operands;
+	for (size_t index = 0; index < inst.NumArgs(); ++index) {
+		const auto arg = inst.Arg(index).Resolve();
+		text += index == 0 ? "" : ", ";
+		if (arg.IsImmediate()) {
+			text += arg.GetType() == IR::Type::F32   ? fmt::format("{}", arg.F32Value())
+			        : arg.GetType() == IR::Type::U32 ? fmt::format("0x{:x}", arg.U32())
+			                                         : "constant";
+		} else if (const auto* source = arg.ResolveInstruction(); source != nullptr) {
+			text += IR::ValueOpcodeName(source->GetOpcode());
+		}
+		if (arg.GetType() == IR::Type::F32 && operands.size() < Common::NanProbe::ORIGIN_OPERANDS) {
+			operands.push_back(bits_of(ctx.Def(inst.Arg(index))));
+		}
+	}
+	const auto operation = Common::NanProbe::KnowOperation(text + ")");
+	if (operation == Common::NanProbe::ORIGIN_OPERATIONS) {
+		return;
+	}
+	uint32_t kinds = ConstantU32(state, 0u);
+	uint32_t scale = 1u;
+	for (uint32_t index = 0; index < Common::NanProbe::ORIGIN_OPERANDS; ++index) {
+		const bool present = index < operands.size();
+		if (present) {
+			made = Binary(state, spv::OpLogicalAnd, boolean, made,
+			              Unary(state, spv::OpLogicalNot, boolean, is_nan(operands[index])));
+		}
+		const auto kind = present ? OperandKind(state, operands[index])
+		                          : ConstantU32(state, Common::NanProbe::OPERAND_KINDS - 1u);
+		kinds = Binary(state, spv::OpIAdd, u32, kinds,
+		               Binary(state, spv::OpIMul, u32, kind, ConstantU32(state, scale)));
+		scale *= Common::NanProbe::OPERAND_KINDS;
+	}
+	const auto first = Common::NanProbe::FIRST_ORIGIN_PAGE + operation * Common::NanProbe::ORIGIN_KINDS;
+	EmitIfCondition(state, made, [&] {
+		RecordBdaFault(state, Binary(state, spv::OpIAdd, u32, ConstantU32(state, first), kinds));
+	});
 }
 
 uint32_t GetBdaPointer(EmitterState& state, uint32_t address) {

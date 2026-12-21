@@ -99,6 +99,8 @@ public:
 	void               MarkHtileRanges(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HoldsHtileRanges(uint64_t vaddr, uint64_t size) const;
 	void               ProcessFaultBuffer();
+	// [LAB] The pages shaders reported since the last scan and what they read there.
+	void ReportFaults();
 	[[nodiscard]] bool MarkBdaAccess(uint64_t vaddr);
 	[[nodiscard]] bool HasUnreportedPages() const { return m_fault_manager.HasUnreportedPages(); }
 	// Uploads the CPU-dirty bytes of the queued ranges `mapped` covers behind one barrier pair.

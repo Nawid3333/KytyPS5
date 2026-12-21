@@ -24937,6 +24937,21 @@ public:
       };
       u32 bits = 0;
       for (const auto word : words) bits += std::popcount(word);
+      if (std::string_view(test.name) == "GraphicsNanProbeOrigin") {
+        namespace Probe = Common::NanProbe;
+        u32 origins = 0;
+        u32 kinds = 0;
+        for (u32 page = Probe::FIRST_ORIGIN_PAGE; page < Probe::FIRST_PAGE; ++page) {
+          if ((words[page / 32u] >> (page % 32u) & 1u) == 0u) continue;
+          ++origins;
+          kinds = (page - Probe::FIRST_ORIGIN_PAGE) % Probe::ORIGIN_KINDS;
+          (void)Probe::Report(page);
+        }
+        constexpr u32 zero_times_infinity = 0u + 4u * 8u + 7u * 64u;
+        Require(test.name, "graphics", origins == 1u && kinds == zero_times_infinity,
+                "the probe did not name exactly the product of zero and infinity");
+        bits -= origins;
+      }
       Require(test.name, "graphics", set(false) && set(true) && bits == 2u,
               "the NaN probe did not set exactly its NaN and its infinity bit");
       DestroyBuffer(&fault_bits);
@@ -51664,6 +51679,25 @@ GraphicsCase GraphicsNanProbeExport() {
           {O::V_MOV_B32, O::EXP, O::S_ENDPGM}};
 }
 
+// [LAB] A traced shader names the operation that turns 0 * inf into NaN and both operands.
+constexpr const char *NanOriginName = "GraphicsNanProbeOrigin";
+
+GraphicsCase GraphicsNanProbeOrigin() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  AppendVMovLiteral(&code, 1, 0u);
+  AppendVMovLiteral(&code, 2, 0x7f800000u);
+  AppendVMovLiteral(&code, 3, 0x3f000000u);
+  code.push_back(EncodeVop2(0x08, 4, Vgpr(1), 2));
+  code.push_back(EncodeVop2(0x08, 5, Vgpr(4), 3));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(5, 2, 3, 1));
+  AppendEnd(&code);
+  return {NanOriginName, code, {0u, 0x7f800000u, 0x3f000000u, 0u},
+          {O::V_MOV_B32, O::V_MUL_F32, O::EXP, O::S_ENDPGM}};
+}
+
 GraphicsCase GraphicsDsAddtidScratchExport() {
   using O = ShaderOpcode;
 
@@ -60282,6 +60316,8 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     Common::NanProbe::g_enabled = true;
     RunGraphicsCase(&vulkan, GraphicsNanProbeExport());
+    Common::NanProbe::g_traced_shader = 0u;
+    RunGraphicsCase(&vulkan, GraphicsNanProbeOrigin());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--helper-lanes-only") == 0) {

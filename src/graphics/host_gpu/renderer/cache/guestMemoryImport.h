@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -21,6 +22,9 @@ public:
 
 	[[nodiscard]] bool              Available() const noexcept { return !m_chunks.empty(); }
 	[[nodiscard]] vk::DeviceAddress Address(uint64_t backing_offset);
+	// [LAB] What a shader reads at an offset without a buffer.
+	[[nodiscard]] const char* Describe(uint64_t backing_offset) const;
+	[[nodiscard]] std::string Summary() const;
 
 private:
 	static constexpr uint64_t ChunkSize = 64ull * 1024 * 1024;

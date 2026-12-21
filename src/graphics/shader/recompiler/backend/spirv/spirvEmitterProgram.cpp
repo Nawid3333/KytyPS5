@@ -224,6 +224,7 @@ void Invoke(Return (*emit)(Context&, Args...), ValueEmitContext& ctx, const IR::
 		} else {
 			static_assert(std::is_same_v<Return, uint32_t>);
 			ctx.Define(inst, call());
+			EmitNanOrigin(ctx, inst);
 		}
 	}(std::index_sequence_for<Args...> {});
 }

@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 
 namespace Libs::Graphics {
 
@@ -21,6 +22,8 @@ public:
 
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return &m_fault_buffer; }
 	void                  ProcessFaultBuffer();
+	// [LAB] The bitmap itself, readable after a device loss.
+	[[nodiscard]] std::span<const uint32_t> FaultWords();
 	[[nodiscard]] bool    HasUnreportedPages() const noexcept { return m_unreported_pages; }
 
 private:

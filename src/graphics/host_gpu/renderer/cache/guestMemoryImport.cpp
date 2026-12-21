@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <fmt/format.h>
 
 namespace Libs::Graphics {
 
@@ -54,12 +55,35 @@ vk::DeviceAddress GuestMemoryImport::Address(uint64_t backing_offset) {
 		const auto begin = index * ChunkSize;
 		chunk = Import(m_store.subspan(begin, std::min(ChunkSize, m_store.size() - begin)));
 		if (chunk->address == 0) {
-			LOGF("GPU: guest memory chunk %" PRIu64 " cannot be read in place\n", index);
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[INPLACE] guest memory chunk {} cannot be read in place, {} MB can\n", index,
+			    m_graphics.imported_guest_memory >> 20u));
 		} else {
 			LOGF("GPU: guest memory chunk %" PRIu64 " is read in place\n", index);
 		}
 	}
 	return chunk->address == 0 ? 0 : chunk->address + backing_offset % ChunkSize;
+}
+
+const char* GuestMemoryImport::Describe(uint64_t backing_offset) const {
+	const auto index = backing_offset / ChunkSize;
+	if (m_chunks.empty()) {
+		return "zeros, this driver cannot read guest memory in place";
+	}
+	if (index >= m_chunks.size() || !m_chunks[index]) {
+		return "zeros, the page was never entered";
+	}
+	return m_chunks[index]->address == 0 ? "zeros, its chunk was refused" : "read in place";
+}
+
+std::string GuestMemoryImport::Summary() const {
+	const auto count = [&](bool refused) {
+		return std::ranges::count_if(m_chunks, [&](const auto& chunk) {
+			return chunk && (chunk->address == 0) == refused;
+		});
+	};
+	return fmt::format("{} of {} chunks of 64 MB read in place, {} refused", count(false),
+	                   m_chunks.size(), count(true));
 }
 
 std::optional<uint32_t> GuestMemoryImport::CoherentMemoryType(uint32_t types, uint64_t size) const {

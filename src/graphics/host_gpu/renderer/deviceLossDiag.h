@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 
 namespace Libs::Graphics {
 
@@ -35,6 +36,8 @@ struct Inputs {
 };
 
 bool     Enabled();
+// [LAB] Called at the end of the report.
+void     OnReport(std::function<void()> extra);
 void     Init(GraphicContext& graphics);
 void     NoteInputs(uint32_t id, const Inputs& inputs);
 uint32_t Begin(vk::CommandBuffer buffer, Kind kind, uint64_t hash0, uint64_t hash1, uint64_t tick);

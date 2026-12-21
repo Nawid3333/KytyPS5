@@ -17,6 +17,7 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics::DeviceLossDiag {
@@ -41,6 +42,7 @@ struct Entry {
 
 GraphicContext*             g_graphics = nullptr;
 bool                        g_enabled  = false;
+std::function<void()>       g_extra;
 std::array<Entry, RingSize> g_ring;
 std::atomic<uint32_t>       g_next_id {0};
 std::atomic<bool>           g_reported {false};
@@ -291,6 +293,10 @@ void SaveShader(uint64_t hash) {
 
 } // namespace
 
+void OnReport(std::function<void()> extra) {
+	g_extra = std::move(extra);
+}
+
 void Init(GraphicContext& graphics) {
 	g_graphics = &graphics;
 	g_enabled  = Config::DeviceLossReportEnabled();
@@ -426,6 +432,9 @@ void Report(const char* where, vk::Result result, uint64_t known_gpu_tick) {
 		}
 	}
 	Write("[DEVLOST] ===== end =====\n");
+	if (g_extra) {
+		g_extra();
+	}
 	TreeTrace::Report();
 }
 
