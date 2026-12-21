@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 
 #include "common/assert.h"
@@ -43,6 +44,7 @@ static bool DccAlphaOnMsb(const HW::ColorInfo& info) {
 void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColorInfo& r,
                                               uint32_t rt_slot, bool ignore_target_mask,
                                               bool exact_format) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::RenderTargets);
 	KYTY_PROFILER_FUNCTION();
 	const auto& hw = buffer.GetRegisters();
 

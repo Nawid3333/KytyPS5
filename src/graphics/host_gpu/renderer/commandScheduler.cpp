@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include "common/assert.h"
@@ -266,6 +267,7 @@ bool CommandScheduler::HasPendingPriorityOperations() {
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
+	const SpeedLog::WaitScope wait_scope(SpeedLog::WAIT_BACKGROUND);
 	while (!stop.stop_requested()) {
 		PendingOperation operation;
 		{
@@ -344,6 +346,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Submit);
 	EXIT_IF(m_command.IsInvalid());
 
 	m_command.End();

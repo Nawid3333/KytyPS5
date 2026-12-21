@@ -486,6 +486,7 @@ void GuestGpu::ThreadRun(void* data) {
 			{
 				Common::DebugCounters::ScopedTimer busy(
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
+				const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Packets);
 				command();
 			}
 
@@ -500,6 +501,7 @@ void GuestGpu::ThreadRun(void* data) {
 		const bool complete = [&] {
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
+			const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Packets);
 			return gpu->Process(submission);
 		}();
 

@@ -1,6 +1,7 @@
 #ifndef GRAPHICS_HOST_GPU_RENDERER_CACHE_SPEEDLOG_H_
 #define GRAPHICS_HOST_GPU_RENDERER_CACHE_SPEEDLOG_H_
 
+#include "graphics/host_gpu/renderer/cache/speedPhase.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 
 #include <cstdint>
@@ -19,7 +20,8 @@ struct Upload {
 constexpr uint32_t WAIT_DRAW_COUNT = 256;
 constexpr uint32_t WAIT_NO_PACKET  = 257;
 constexpr uint32_t WAIT_GUEST_READ = 258;
-constexpr uint32_t WAIT_CAUSES     = 259;
+constexpr uint32_t WAIT_BACKGROUND = 259;
+constexpr uint32_t WAIT_CAUSES     = 260;
 
 inline thread_local uint32_t g_wait_cause = WAIT_NO_PACKET;
 
@@ -50,6 +52,14 @@ private:
 void GpuWait(uint64_t nanoseconds);
 void MemoryFault(uint64_t address, bool write, uint64_t nanoseconds);
 void TextureUpload(const ImageInfo& info, const Upload& upload);
+struct LookupWork {
+	uint64_t reads    = 0;
+	uint64_t bytes    = 0;
+	uint64_t entries  = 0;
+	uint64_t variants = 0;
+};
+
+void ShaderLookup(uint64_t shader, uint64_t nanoseconds, const LookupWork& work);
 void Flip();
 
 } // namespace Libs::Graphics::SpeedLog

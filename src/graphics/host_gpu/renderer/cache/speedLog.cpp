@@ -140,6 +140,7 @@ std::string WaitName(uint32_t cause) {
 		case WAIT_DRAW_COUNT: return "indirect draw count";
 		case WAIT_NO_PACKET: return "outside packets";
 		case WAIT_GUEST_READ: return "read by the game's CPU code";
+		case WAIT_BACKGROUND: return "background thread (stalls nothing)";
 		case Pm4::IT_NOP: return "NOP";
 		case Pm4::IT_DISPATCH_DIRECT: return "DISPATCH_DIRECT";
 		case Pm4::IT_DISPATCH_INDIRECT: return "DISPATCH_INDIRECT";
@@ -157,6 +158,81 @@ std::string WaitName(uint32_t cause) {
 		case Pm4::IT_INDIRECT_BUFFER: return "INDIRECT_BUFFER";
 		default: return fmt::format("packet 0x{:02x}", cause);
 	}
+}
+
+constexpr std::array<const char*, static_cast<size_t>(Phase::Count)> PHASE_NAMES {
+    "packets and registers", "shader resources", "pipelines", "textures", "texture uploads", "buffers",
+    "render targets", "descriptors", "draw recording", "page protection", "submits", "waiting for the GPU"};
+
+std::string TakePhases(double seconds) {
+	std::array<std::pair<uint64_t, const char*>, PHASE_NAMES.size()> phases;
+	for (size_t i = 0; i < phases.size(); i++) {
+		phases[i] = {g_phase_ns[i].exchange(0, std::memory_order_relaxed), PHASE_NAMES[i]};
+	}
+	std::ranges::sort(phases, std::greater {});
+	std::string text = "[SPEED]   guest GPU thread by work, ms per second: ";
+	for (size_t i = 0; i < phases.size(); i++) {
+		text += fmt::format("{}{} {:.0f}", i == 0 ? "" : ", ", phases[i].second,
+		                    static_cast<double>(phases[i].first) * 1e-6 / seconds);
+	}
+	return text + "\n";
+}
+
+struct Lookup {
+	std::atomic<uint64_t> shader      = 0;
+	std::atomic<uint64_t> count       = 0;
+	std::atomic<uint64_t> nanoseconds = 0;
+	std::atomic<uint64_t> reads       = 0;
+	std::atomic<uint64_t> bytes       = 0;
+	std::atomic<uint64_t> entries     = 0;
+	std::atomic<uint64_t> variants    = 0;
+};
+
+constexpr size_t LOOKUP_SLOTS  = 8192;
+constexpr size_t LOOKUP_PROBES = 16;
+constexpr size_t SHOWN_LOOKUPS = 8;
+
+std::array<Lookup, LOOKUP_SLOTS> g_lookups;
+
+std::string TakeLookups(double seconds) {
+	struct Shown {
+		uint64_t   shader      = 0;
+		uint64_t   count       = 0;
+		uint64_t   nanoseconds = 0;
+		LookupWork work;
+	};
+	std::vector<Shown> shown;
+	uint64_t           total = 0;
+	uint64_t           count = 0;
+	for (auto& lookup: g_lookups) {
+		const Shown taken {lookup.shader.load(), lookup.count.exchange(0),
+		                   lookup.nanoseconds.exchange(0),
+		                   {lookup.reads.exchange(0), lookup.bytes.exchange(0),
+		                    lookup.entries.exchange(0), lookup.variants.load()}};
+		if (taken.count != 0) {
+			shown.push_back(taken);
+			total += taken.nanoseconds;
+			count += taken.count;
+		}
+	}
+	std::ranges::sort(shown, std::greater {}, &Shown::nanoseconds);
+	std::string text = fmt::format("[SPEED]   shader resources by shader, per second: reading tables {:.0f} ms "
+	                               "for {:.0f} lookups of {} shaders",
+	                               static_cast<double>(total) * 1e-6 / seconds,
+	                               static_cast<double>(count) / seconds, shown.size());
+	shown.resize(std::min(shown.size(), SHOWN_LOOKUPS));
+	for (const auto& lookup: shown) {
+		const auto each = [&](uint64_t value) {
+			return static_cast<double>(value) / static_cast<double>(lookup.count);
+		};
+		text += fmt::format(", {:016x} {:.1f} ms in {:.0f} (each {:.1f} reads, {:.2f} KB, "
+		                    "{:.1f} table entries; {} variants)",
+		                    lookup.shader, static_cast<double>(lookup.nanoseconds) * 1e-6 / seconds,
+		                    static_cast<double>(lookup.count) / seconds, each(lookup.work.reads),
+		                    each(lookup.work.bytes) / 1024.0, each(lookup.work.entries),
+		                    lookup.work.variants);
+	}
+	return text + "\n";
 }
 
 std::string TakeWaits(double seconds) {
@@ -264,6 +340,25 @@ void GpuWait(uint64_t nanoseconds) {
 	wait.nanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
 }
 
+void ShaderLookup(uint64_t shader, uint64_t nanoseconds, const LookupWork& work) {
+	for (size_t i = 0; i < LOOKUP_PROBES; i++) {
+		auto&    lookup = g_lookups[(shader + i) % LOOKUP_SLOTS];
+		uint64_t owner  = lookup.shader.load(std::memory_order_relaxed);
+		if (owner == 0 && lookup.shader.compare_exchange_strong(owner, shader)) {
+			owner = shader;
+		}
+		if (owner == shader) {
+			lookup.count.fetch_add(1, std::memory_order_relaxed);
+			lookup.nanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
+			lookup.reads.fetch_add(work.reads, std::memory_order_relaxed);
+			lookup.bytes.fetch_add(work.bytes, std::memory_order_relaxed);
+			lookup.entries.fetch_add(work.entries, std::memory_order_relaxed);
+			lookup.variants.store(work.variants, std::memory_order_relaxed);
+			return;
+		}
+	}
+}
+
 void MemoryFault(uint64_t address, bool write, uint64_t nanoseconds) {
 	if (write) {
 		const auto fault_page = address >> FAULT_PAGE_SHIFT;
@@ -358,6 +453,8 @@ void Flip() {
         rate(Counter::TextureDownloadBytes) * MB, rate(Counter::BufferUploadBytes) * MB,
         rate(Counter::BufferDownloadBytes) * MB, rate(Counter::GpuFaults));
 
+	text += TakePhases(seconds);
+	text += TakeLookups(seconds);
 	text += TakeWaits(seconds);
 	text += TakeFaults(seconds);
 

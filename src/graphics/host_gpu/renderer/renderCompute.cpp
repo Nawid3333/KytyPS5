@@ -3,6 +3,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/fidelityCensus.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -141,6 +142,32 @@ bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t grou
 	resolved_clear      = fill.value;
 	resolved_size       = size;
 	return true;
+}
+
+// Depth metadata is only a clear flag here: names the shaders whose use of it needs the real words.
+static void NoteHtileUse(const ShaderComputeInputInfo& input, TextureCache& cache) {
+	const auto&                         program   = input.stage.module->info;
+	const auto&                         resources = *input.stage.resources;
+	const Common::FidelityCensus::Scope census("CS", program.shader_hash);
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+		const auto address    = descriptor.Base48();
+		if (!cache.FindHtile(address).Valid()) {
+			continue;
+		}
+		if (program.info.buffers[i].read) {
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::HtileRead);
+		}
+		if (!program.info.buffers[i].written) {
+			continue;
+		}
+		const auto& fill = resources.uniform_fill;
+		if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Buffer && fill.resource == i) {
+			cache.NoteHtileFill(address, descriptor.GetSize(), fill.value);
+		} else {
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::HtileTileWrites);
+		}
+	}
 }
 
 bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
@@ -366,6 +393,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
+	NoteHtileUse(input_info, m_context.GetTextureCache());
 	if (resources.specialization_reads.empty() &&
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
@@ -530,6 +558,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	NoteHtileUse(input_info, m_context.GetTextureCache());
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;

@@ -33,6 +33,12 @@ enum class Path : uint8_t {
 	MeshRestartIgnored,
 	StructOffsetPastStride,
 	LdsOrderFence, // shared memory accesses of one wave fenced to keep their order
+	HtileFillNotClear,
+	HtilePartFill,
+	HtileTileWrites,
+	HtileRead,
+	HtileCopiedOver,
+	HtileSetBeforeDepth,
 	Count
 };
 
