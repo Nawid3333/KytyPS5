@@ -1259,7 +1259,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
         m_context.GetCommandScheduler().CurrentTick());
 	const bool left_out = state.ps_active &&
 	                      Common::ShaderFinder::Get().LeavesOut(
-	                          true, state.ps_input_info.stage.module->info.shader_hash);
+	                          true, state.ps_input_info.stage.module->info.shader_hash,
+	                          buffer.GetShaders().GetPs().ps_regs.data_addr);
 	if (left_out) {
 		// The draw's state stays recorded.
 	} else if (mesh_task) {

@@ -507,7 +507,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto diag_id = DeviceLossDiag::Begin(vk_buffer, DeviceLossDiag::Kind::Dispatch,
 	                                           program.shader_hash, sh_ctx.GetCs().cs_regs.data_addr,
 	                                           m_context.GetCommandScheduler().CurrentTick());
-	const bool left_out = Common::ShaderFinder::Get().LeavesOut(false, program.shader_hash);
+	const bool left_out = Common::ShaderFinder::Get().LeavesOut(
+	    false, program.shader_hash, sh_ctx.GetCs().cs_regs.data_addr);
 	if (left_out) {
 		// The dispatch's state stays recorded.
 	} else if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
@@ -593,7 +594,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	const auto diag_id = DeviceLossDiag::Begin(vk_buffer, DeviceLossDiag::Kind::DispatchIndirect,
 	                                           program.shader_hash, cs_regs.cs_regs.data_addr,
 	                                           m_context.GetCommandScheduler().CurrentTick());
-	if (!Common::ShaderFinder::Get().LeavesOut(false, program.shader_hash)) {
+	if (!Common::ShaderFinder::Get().LeavesOut(false, program.shader_hash,
+	                                           cs_regs.cs_regs.data_addr)) {
 		vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	}
 	DeviceLossDiag::End(vk_buffer, diag_id);
