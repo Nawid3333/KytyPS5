@@ -8,6 +8,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/fidelityCensus.h"
+#include "common/shaderFinder.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -1279,7 +1280,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	buffer.BeginRendering(layer_split ? layer_windows.front() : rendering);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
+	const bool    left_out          = state.ps_active &&
+	                      Common::ShaderFinder::Get().LeavesOut(
+	                          true, state.ps_input_info.stage.module->info.shader_hash);
 	const auto    draw_mesh         = [&] {
+		if (left_out) {
+			return;
+		}
 		if (mesh_task) {
 			vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 		} else {
@@ -1297,6 +1304,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
         m_context.GetCommandScheduler().CurrentTick());
 	if (mesh_active) {
 		draw_mesh();
+	} else if (left_out) {
+		// The draw's state stays recorded.
 	} else if (args_buffer.first == nullptr) {
 		EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
 	} else if (draw.indexed) {
