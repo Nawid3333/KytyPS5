@@ -23,6 +23,7 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -1053,7 +1054,14 @@ void BufferCache::ReportFaults() {
 	struct Range {
 		uint64_t    first = 0;
 		uint64_t    pages = 0;
+		uint64_t    zeros = 0;
 		const char* state = nullptr;
+	};
+	const auto store   = LibKernel::Memory::BackingStore();
+	const auto is_zero = [&](std::optional<uint64_t> offset) {
+		return offset && *offset + CACHING_PAGESIZE <= store.size() &&
+		       std::ranges::all_of(store.subspan(*offset, CACHING_PAGESIZE),
+		                           [](uint8_t byte) { return byte == 0; });
 	};
 	std::vector<Range> ranges;
 	uint64_t           total = 0;
@@ -1075,17 +1083,19 @@ void BufferCache::ReportFaults() {
 			    ranges.back().first + ranges.back().pages * CACHING_PAGESIZE == address) {
 				++ranges.back().pages;
 			} else {
-				ranges.push_back({address, 1, state});
+				ranges.push_back({address, 1, 0, state});
 			}
+			ranges.back().zeros += is_zero(offset) ? 1u : 0u;
 		}
 	}
 	Log::WriteToConsoleAndLog(
 	    fmt::format("[INPLACE] {}\n[INPLACE] {} pages reported in {} ranges\n",
 	                m_guest_memory.Summary(), total, ranges.size()));
 	for (size_t index = 0; index < std::min(ranges.size(), MaxRanges); ++index) {
-		Log::WriteToConsoleAndLog(fmt::format("[INPLACE] 0x{:016x} {} pages: {}\n",
+		Log::WriteToConsoleAndLog(fmt::format("[INPLACE] 0x{:016x} {} pages ({} only zeros in "
+		                                      "the game's memory): {}\n",
 		                                      ranges[index].first, ranges[index].pages,
-		                                      ranges[index].state));
+		                                      ranges[index].zeros, ranges[index].state));
 	}
 }
 
