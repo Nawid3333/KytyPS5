@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/deviceLossDiag.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
@@ -82,6 +83,35 @@ static void NoteLossInputs(RenderContext& context, uint32_t id, const Program& p
 		                           context.GetBufferCache().HasGpuDirtyBytes(r.Base48(), size)};
 	}
 	DeviceLossDiag::NoteInputs(id, inputs);
+}
+
+template <typename Program>
+static void NoteWatchedDispatch(const Program& program,
+                                const ShaderRecompiler::IR::ResourceSnapshot& resources,
+                                std::array<uint32_t, 3> groups) {
+	constexpr uint64_t WatchedShader = 0xdb359f84931e085full;
+	constexpr uint32_t MaxReports    = 12;
+	static std::atomic<uint32_t> reports {0};
+	if (program.shader_hash != WatchedShader || reports.fetch_add(1) >= MaxReports) {
+		return;
+	}
+	auto text = fmt::format("[R11] CS_{:016x} groups={}x{}x{} user data:", program.shader_hash,
+	                        groups[0], groups[1], groups[2]);
+	for (size_t i = 0; i < std::min<size_t>(resources.user_data.size(), 16); i++) {
+		text += fmt::format(" {:08x}", resources.user_data[i]);
+	}
+	text += "\n";
+	for (size_t i = 0; i < resources.buffers.size(); i++) {
+		const auto r    = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+		const auto info = ShaderRecompiler::Format::GetFormatInfo(r.Format());
+		text += fmt::format("[R11]   buffer[{}] V# {:08x} {:08x} {:08x} {:08x} base=0x{:012x} stride={} "
+		                    "records={} format={} known={} written={}\n",
+		                    i, r.fields[0], r.fields[1], r.fields[2], r.fields[3], r.Base48(),
+		                    r.Stride(), r.NumRecords(), r.RawFormat(),
+		                    info.type != ShaderRecompiler::Format::ComponentType::Unknown,
+		                    i < program.info.buffers.size() && program.info.buffers[i].written);
+	}
+	Log::WriteToConsoleAndLog(text);
 }
 
 template <typename Program>
@@ -518,6 +548,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	    sh_ctx.GetCs().cs_regs.data_addr, m_context.GetCommandScheduler().CurrentTick());
 	NoteLossInputs(m_context, diag_id, program, resources,
 	               {thread_group_x, thread_group_y, thread_group_z}, 0);
+	NoteWatchedDispatch(program, resources, {thread_group_x, thread_group_y, thread_group_z});
 	TreeTrace::Dispatch             tree_dispatch;
 	std::vector<TreeTrace::Binding> tree_bindings;
 	const bool tree_traced = BeginTreeTrace(m_context, program, resources, bindings,
@@ -617,6 +648,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	                                           program.shader_hash, cs_regs.cs_regs.data_addr,
 	                                           m_context.GetCommandScheduler().CurrentTick());
 	NoteLossInputs(m_context, diag_id, program, *input_info.stage.resources, {}, args_addr);
+	NoteWatchedDispatch(program, *input_info.stage.resources, {0u, 0u, 0u});
 	TreeTrace::Dispatch             tree_dispatch;
 	std::vector<TreeTrace::Binding> tree_bindings;
 	const bool tree_traced = BeginTreeTrace(m_context, program, *input_info.stage.resources,
