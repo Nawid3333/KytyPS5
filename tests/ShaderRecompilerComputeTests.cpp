@@ -50661,6 +50661,7 @@ void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
         typed.numeric_class = Prospero::TextureNumericClass::Float;
         if (!fetch) compiled.program.info.samplers.pop_back();
         // One entry the shader converts keeps its own scale beside entries that need none.
+        const auto plain = std::pair{typed.conversion_format, typed.shader_swizzle};
         typed.conversion_format = Prospero::BufferFormat::k8_8UScaled;
         typed.shader_swizzle = 05454u;
         compiled.program.shader_info_complete = false;
@@ -50682,8 +50683,7 @@ void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
             vulkan.ReadBuffer(test.name, scaled_buffer, scaled.expected.size());
         vulkan.DestroyBuffer(&scaled_buffer);
         CompareWords(scaled, "entry with its own conversion", scaled.expected, scaled_actual);
-        typed.conversion_format = Prospero::BufferFormat::kInvalid;
-        typed.shader_swizzle = 0u;
+        std::tie(typed.conversion_format, typed.shader_swizzle) = plain;
         compiled.program.shader_info_complete = false;
         CollectShaderInfo(compiled.program, {.compute = &compute});
       }
