@@ -48428,6 +48428,30 @@ void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
                 "mixed image classes lost raw result bits or expanded per image");
         typed.numeric_class = Prospero::TextureNumericClass::Float;
         if (!fetch) compiled.program.info.samplers.pop_back();
+        // One entry the shader converts keeps its own scale beside entries that need none.
+        typed.conversion_format = Prospero::BufferFormat::k8_8UScaled;
+        typed.shader_swizzle = 05454u;
+        compiled.program.shader_info_complete = false;
+        CollectShaderInfo(compiled.program, {.compute = &compute});
+        compiled.spirv = ShaderRecompiler::Spirv::EmitProgram(compiled.program, {.compute = &compute});
+        ValidateSpirv("IndirectImageMixedConversion", compiled.spirv);
+        auto scaled = test;
+        for (u32 lane = 0; lane < ordinals.size(); ++lane) {
+          if (selected_resources[compiled.resources.flattened_srt[1u + lane]] == 3u)
+            scaled.expected[lane] = std::bit_cast<u32>(
+                std::bit_cast<float>(test.expected[lane]) * 255.0f);
+        }
+        Require(test.name, "converted entry is selected", scaled.expected != test.expected,
+                "no lane selects the converted entry");
+        auto scaled_buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size());
+        vulkan.Dispatch(scaled, compiled, scaled_buffer, nullptr, nullptr, nullptr, nullptr,
+                        fetch ? vk::Sampler{} : native_sampler, textures);
+        const auto scaled_actual =
+            vulkan.ReadBuffer(test.name, scaled_buffer, scaled.expected.size());
+        vulkan.DestroyBuffer(&scaled_buffer);
+        CompareWords(scaled, "entry with its own conversion", scaled.expected, scaled_actual);
+        typed.conversion_format = Prospero::BufferFormat::kInvalid;
+        typed.shader_swizzle = 0u;
         compiled.program.shader_info_complete = false;
         CollectShaderInfo(compiled.program, {.compute = &compute});
       }
