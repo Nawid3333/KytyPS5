@@ -51679,6 +51679,56 @@ GraphicsCase GraphicsNanProbeExport() {
           {O::V_MOV_B32, O::EXP, O::S_ENDPGM}};
 }
 
+// The clamp modifier turns NaN into 0 and V_MAX_F32 returns its other operand, on runtime values.
+GraphicsCase GraphicsClampNan(bool clamp) {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  for (u32 reg = 0; reg < 3; ++reg) code.push_back(EncodeVop1(0x01, 1 + reg, reg));
+  AppendVop3(&code, 0x108, 4, Vgpr(1), Vgpr(2), 0, 0, 0, clamp);
+  AppendVop3(&code, 0x108, 5, Vgpr(1), Vgpr(2));
+  code.push_back(EncodeVop2(0x10, 6, Vgpr(5), 3));
+  AppendVop3(&code, 0x141, 7, Vgpr(1), Vgpr(2), Vgpr(3), 0, 0, clamp);
+  AppendVop3(&code, 0x104, 8, Vgpr(2), Vgpr(2), 0, 0, 0, clamp);
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 6, 7, 8));
+  AppendEnd(&code);
+  GraphicsCase test{"GraphicsClampNan", code, {0u, 0x3f800000u, 0u, 0u},
+                    {O::V_MOV_B32, O::V_MUL_F32, O::V_MAX_F32, O::V_MAD_F32, O::V_SUB_F32, O::EXP,
+                     O::S_ENDPGM}};
+  test.user_data[0] = 0u;
+  test.user_data[1] = 0x7f800000u;
+  test.user_data[2] = 0x3f800000u;
+  test.has_user_data = true;
+  return test;
+}
+
+TestCase VectorClampNanRuntime() {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = "VectorClampNanRuntime";
+  test.initial = {0u, 0x7f800000u, 0x3f800000u};
+  test.expected = test.initial;
+  auto &code = test.code;
+  for (u32 reg = 0; reg < 3; ++reg) {
+    AppendVMovU32(&code, 30, reg * 4u);
+    AppendBufferLoadDword(&code, 1 + reg, 30);
+  }
+  AppendVop3(&code, 0x108, 4, Vgpr(1), Vgpr(2), 0, 0, 0, true);
+  AppendVop3(&code, 0x108, 5, Vgpr(1), Vgpr(2));
+  code.push_back(EncodeVop2(0x10, 6, Vgpr(5), 3));
+  AppendVop3(&code, 0x141, 7, Vgpr(1), Vgpr(2), Vgpr(3), 0, 0, true);
+  AppendVop3(&code, 0x104, 8, Vgpr(2), Vgpr(2), 0, 0, 0, true);
+  constexpr u32 results[] = {4, 6, 7, 8};
+  for (u32 i = 0; i < 4; ++i) AppendStoreVgpr(&code, results[i], 3 + i);
+  test.expected.insert(test.expected.end(), {0u, 0x3f800000u, 0u, 0u});
+  AppendEnd(&code);
+  test.initial.resize(test.expected.size());
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_MUL_F32, O::V_MAX_F32, O::V_MAD_F32,
+                  O::V_SUB_F32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
 // [LAB] A traced shader names the operation that turns 0 * inf into NaN and both operands.
 constexpr const char *NanOriginName = "GraphicsNanProbeOrigin";
 
@@ -60310,6 +60360,18 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--packed-integer-neg-only") == 0) {
     VulkanHarness vulkan;
     RunCase(&vulkan, Vop3pIntegerNegationCapturedAndSelectedHalves());
+    return 0;
+  }
+  if (argc == 2 && std::strncmp(argv[1], "--clamp-nan", 11) == 0) {
+    VulkanHarness vulkan;
+    if (std::strcmp(argv[1], "--clamp-nan-raw") == 0) {
+      RunGraphicsCase(&vulkan, GraphicsClampNan(false));
+      return 0;
+    }
+    RunCase(&vulkan, VectorClampNanRuntime());
+    std::puts("compute clamp ok");
+    RunGraphicsCase(&vulkan, GraphicsClampNan(true));
+    std::puts("pixel clamp ok");
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--nan-probe-only") == 0) {
