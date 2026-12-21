@@ -1282,7 +1282,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
 	const bool    left_out          = state.ps_active &&
 	                      Common::ShaderFinder::Get().LeavesOut(
-	                          true, state.ps_input_info.stage.module->info.shader_hash);
+	                          true, state.ps_input_info.stage.module->info.shader_hash,
+	                          buffer.GetShaders().GetPs().ps_regs.data_addr);
 	const auto    draw_mesh         = [&] {
 		if (left_out) {
 			return;

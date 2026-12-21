@@ -6,7 +6,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <fmt/format.h>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -24,12 +27,28 @@ public:
 		return finder;
 	}
 
+	// Keeps the header a game hands over with its code, as it is before the emulator relocates it.
+	void NoteBinary(uint64_t code, const void* header, uint32_t header_size, uint32_t code_size) {
+		if (header_size > MaxHeaderSize) {
+			return;
+		}
+		Binary binary;
+		binary.header.resize(header_size);
+		std::memcpy(binary.header.data(), header, header_size);
+		binary.code_size = code_size;
+		std::lock_guard lock(m_mutex);
+		m_binaries[code] = std::move(binary);
+	}
+
 	// Notes the use of a shader; true while its dispatch or draw is to be left out.
-	bool LeavesOut(bool pixel, uint64_t hash) {
+	bool LeavesOut(bool pixel, uint64_t hash, uint64_t code) {
 		if (hash == 0) {
 			return false;
 		}
 		std::lock_guard lock(m_mutex);
+		if (hash == m_save) {
+			Save(pixel, hash, code);
+		}
 		auto [entry, added] = m_seen.try_emplace(Key {pixel, hash});
 		if (added) {
 			entry->second.order = m_seen.size();
@@ -51,6 +70,9 @@ public:
 		}
 		m_runs = !m_runs;
 		m_next = Clock::now() + StepTime;
+		if (!m_runs) {
+			m_save = m_list[m_index].hash;
+		}
 		Log::WriteToConsoleAndLog(fmt::format("[FIND] {}\n", m_runs ? "continues" : "paused at " + Name()));
 	}
 
@@ -59,6 +81,7 @@ public:
 		if (m_active) {
 			m_runs = false;
 			Move(forward);
+			m_save = m_list[m_index].hash;
 		}
 	}
 
@@ -87,6 +110,13 @@ private:
 	static constexpr auto StepTime   = std::chrono::milliseconds(900);
 	static constexpr auto RecentTime = std::chrono::seconds(2);
 
+	static constexpr uint32_t MaxHeaderSize = 1u << 20u;
+
+	struct Binary {
+		std::vector<char> header;
+		uint32_t          code_size = 0;
+	};
+
 	struct Key {
 		bool     pixel = false;
 		uint64_t hash  = 0;
@@ -102,6 +132,27 @@ private:
 		uint64_t          order = 0;
 		Clock::time_point used {};
 	};
+
+	// Writes the one shader the tester stopped at, so it can be run through other tools.
+	void Save(bool pixel, uint64_t hash, uint64_t code) {
+		m_save           = 0;
+		const auto found = m_binaries.find(code);
+		if (found == m_binaries.end()) {
+			Log::WriteToConsoleAndLog(fmt::format("[FIND] {:016x} has no header\n", hash));
+			return;
+		}
+		const auto folder = std::filesystem::path("_Shaders") / "found" /
+		                    fmt::format("{}_{:016x}", pixel ? "PS" : "CS", hash);
+		std::error_code error;
+		std::filesystem::create_directories(folder, error);
+		const auto write = [&](const char* name, const char* data, size_t size) {
+			std::ofstream(folder / name, std::ios::binary)
+			    .write(data, static_cast<std::streamsize>(size));
+		};
+		write("header.bin", found->second.header.data(), found->second.header.size());
+		write("code.bin", reinterpret_cast<const char*>(code), found->second.code_size);
+		Log::WriteToConsoleAndLog(fmt::format("[FIND] saved {}\n", folder.string()));
+	}
 
 	void Collect() {
 		const auto                              now = Clock::now();
@@ -140,6 +191,8 @@ private:
 	std::mutex                                 m_mutex;
 	std::unordered_map<Key, Seen, KeyHash>     m_seen;
 	std::vector<Key>                           m_list;
+	std::unordered_map<uint64_t, Binary>       m_binaries;
+	uint64_t                                   m_save   = 0;
 	size_t                                     m_index  = 0;
 	bool                                       m_active = false;
 	bool                                       m_runs   = false;

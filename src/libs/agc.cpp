@@ -4,6 +4,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#include "common/shaderFinder.h"
 #include "common/stringUtils.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -613,6 +614,8 @@ int KYTY_SYSV_ABI AgcCreateShader(Shader** dst, void* header, const volatile voi
 	         reinterpret_cast<uint64_t>(header), reinterpret_cast<uint64_t>(code));
 
 	auto* h = static_cast<Shader*>(header);
+	Common::ShaderFinder::Get().NoteBinary(reinterpret_cast<uint64_t>(code), h, h->header_size,
+	                                       h->shader_size);
 
 	auto update_addr = [](auto& m) {
 		if (m != nullptr) {
