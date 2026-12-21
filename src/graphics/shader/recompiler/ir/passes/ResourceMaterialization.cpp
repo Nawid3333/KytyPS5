@@ -5,6 +5,7 @@
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/recompiler/ir/passes/LookupSteps.h"
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
@@ -586,6 +587,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
                                    std::vector<DescriptorValue>& descriptors,
                                    std::vector<Specialization>&  specializations,
                                    Normalize&& normalize, bool* validate_buffer_keys = nullptr) {
+	const LookupSteps::Scope lab_tables(LookupSteps::Step::Tables);
 	const auto& indirect = *program.descriptor_sources[source_index].indirect_descriptor;
 	const auto  descriptor_bytes = read_dwords * sizeof(uint32_t);
 	const auto& sources = indirect.sources;
@@ -1641,6 +1643,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+	const LookupSteps::Scope lab_resources(LookupSteps::Step::Resources);
 	for (auto& keys: program.selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
@@ -1651,7 +1654,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
 	auto& reads = snapshot.specialization_reads;
 	reads = program.source_reads;
-	if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr)) {
+	const bool walked = [&] {
+		const LookupSteps::Scope lab_walk(LookupSteps::Step::Walk);
+		return WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr);
+	}();
+	if (!walked) {
 		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
 		    program.srt_plan_complete, program.srt_reads.size(), runtime.user_data.size()));
 	}
@@ -1853,6 +1860,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		}
 	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
+	LookupSteps::t_work.mapping_words = snapshot.flattened_srt.size();
+	const LookupSteps::Scope lab_specialization(LookupSteps::Step::Specialization);
 	return BuildResourceSpecialization(program, snapshot, specialization);
 }
 
