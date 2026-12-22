@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -85,17 +86,48 @@ static void NoteLossInputs(RenderContext& context, uint32_t id, const Program& p
 	DeviceLossDiag::NoteInputs(id, inputs);
 }
 
+static std::string DescribeProfileRows(uint64_t address, uint64_t size) {
+	constexpr uint32_t Width   = 512;
+	constexpr uint32_t MaxRows = 64;
+	std::string        text;
+	std::vector<float> row(Width);
+	for (uint32_t index = 0; index < MaxRows && (index + 1u) * sizeof(float) * Width <= size; index++) {
+		const auto row_address = address + index * sizeof(float) * Width;
+		if (!LibKernel::Memory::TryReadBacking(row_address, row.data(), sizeof(float) * Width)) {
+			text += fmt::format("[R12]   row {} is not readable\n", index);
+			break;
+		}
+		uint32_t nans = 0, infinities = 0, zeros = 0;
+		float    low = std::numeric_limits<float>::max(), high = std::numeric_limits<float>::lowest();
+		for (const float value: row) {
+			nans += std::isnan(value) ? 1u : 0u;
+			infinities += std::isinf(value) ? 1u : 0u;
+			zeros += value == 0.0f ? 1u : 0u;
+			if (std::isfinite(value)) {
+				low  = std::min(low, value);
+				high = std::max(high, value);
+			}
+		}
+		text += fmt::format("[R12]   row {}: NaN {}, infinity {}, zero {}, lowest {:g}, highest {:g}, "
+		                    "first {:08x} {:08x} {:08x} {:08x}\n",
+		                    index, nans, infinities, zeros, low, high, std::bit_cast<uint32_t>(row[0]),
+		                    std::bit_cast<uint32_t>(row[1]), std::bit_cast<uint32_t>(row[2]),
+		                    std::bit_cast<uint32_t>(row[3]));
+	}
+	return text;
+}
+
 template <typename Program>
-static void NoteWatchedDispatch(const Program& program,
+static void NoteWatchedDispatch(RenderContext& context, const Program& program,
                                 const ShaderRecompiler::IR::ResourceSnapshot& resources,
                                 std::array<uint32_t, 3> groups) {
-	constexpr uint64_t WatchedShader = 0xdb359f84931e085full;
-	constexpr uint32_t MaxReports    = 12;
+	constexpr uint64_t WatchedShader = 0x29171d835082a33cull;
+	constexpr uint32_t MaxReports    = 24;
 	static std::atomic<uint32_t> reports {0};
 	if (program.shader_hash != WatchedShader || reports.fetch_add(1) >= MaxReports) {
 		return;
 	}
-	auto text = fmt::format("[R11] CS_{:016x} groups={}x{}x{} user data:", program.shader_hash,
+	auto text = fmt::format("[R12] CS_{:016x} groups={}x{}x{} user data:", program.shader_hash,
 	                        groups[0], groups[1], groups[2]);
 	for (size_t i = 0; i < std::min<size_t>(resources.user_data.size(), 16); i++) {
 		text += fmt::format(" {:08x}", resources.user_data[i]);
@@ -104,12 +136,21 @@ static void NoteWatchedDispatch(const Program& program,
 	for (size_t i = 0; i < resources.buffers.size(); i++) {
 		const auto r    = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
 		const auto info = ShaderRecompiler::Format::GetFormatInfo(r.Format());
-		text += fmt::format("[R11]   buffer[{}] V# {:08x} {:08x} {:08x} {:08x} base=0x{:012x} stride={} "
-		                    "records={} format={} known={} written={}\n",
+		text += fmt::format("[R12]   buffer[{}] V# {:08x} {:08x} {:08x} {:08x} base=0x{:012x} stride={} "
+		                    "records={} format={} known={} written={}, GPU wrote it: {}\n",
 		                    i, r.fields[0], r.fields[1], r.fields[2], r.fields[3], r.Base48(),
 		                    r.Stride(), r.NumRecords(), r.RawFormat(),
 		                    info.type != ShaderRecompiler::Format::ComponentType::Unknown,
-		                    i < program.info.buffers.size() && program.info.buffers[i].written);
+		                    i < program.info.buffers.size() && program.info.buffers[i].written,
+		                    context.GetBufferCache().HasGpuDirtyBytes(r.Base48(), r.GetSize()));
+		text += DescribeProfileRows(r.Base48(), r.GetSize());
+	}
+	for (size_t i = 0; i < resources.images.size(); i++) {
+		text += fmt::format("[R12]   image[{}] T#", i);
+		for (const auto word: resources.images[i].dwords) {
+			text += fmt::format(" {:08x}", word);
+		}
+		text += "\n";
 	}
 	Log::WriteToConsoleAndLog(text);
 }
@@ -548,7 +589,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	    sh_ctx.GetCs().cs_regs.data_addr, m_context.GetCommandScheduler().CurrentTick());
 	NoteLossInputs(m_context, diag_id, program, resources,
 	               {thread_group_x, thread_group_y, thread_group_z}, 0);
-	NoteWatchedDispatch(program, resources, {thread_group_x, thread_group_y, thread_group_z});
+	NoteWatchedDispatch(m_context, program, resources, {thread_group_x, thread_group_y, thread_group_z});
 	TreeTrace::Dispatch             tree_dispatch;
 	std::vector<TreeTrace::Binding> tree_bindings;
 	const bool tree_traced = BeginTreeTrace(m_context, program, resources, bindings,
@@ -648,7 +689,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	                                           program.shader_hash, cs_regs.cs_regs.data_addr,
 	                                           m_context.GetCommandScheduler().CurrentTick());
 	NoteLossInputs(m_context, diag_id, program, *input_info.stage.resources, {}, args_addr);
-	NoteWatchedDispatch(program, *input_info.stage.resources, {0u, 0u, 0u});
+	NoteWatchedDispatch(m_context, program, *input_info.stage.resources, {0u, 0u, 0u});
 	TreeTrace::Dispatch             tree_dispatch;
 	std::vector<TreeTrace::Binding> tree_bindings;
 	const bool tree_traced = BeginTreeTrace(m_context, program, *input_info.stage.resources,

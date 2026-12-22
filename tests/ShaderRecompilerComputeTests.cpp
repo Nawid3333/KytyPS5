@@ -51730,6 +51730,48 @@ TestCase VectorClampNanRuntime() {
   return test;
 }
 
+// [LAB] A watched shader reports that this image gave it a NaN and an infinity.
+TestCase NanProbeImageInput() {
+  using O = ShaderOpcode;
+  namespace Probe = Common::NanProbe;
+
+  std::vector<u32> code;
+  AppendVMovU32(&code, 21, 1);
+  for (const u32 texel : {1u, 2u}) {
+    AppendVMovU32(&code, 20, texel);
+    code.push_back(EncodeMimg0(0x00, 0x1, 0, false, 4));
+    code.push_back(EncodeMimg1(texel, 20));
+  }
+  AppendStoreVgpr(&code, 1, 0);
+  AppendStoreVgpr(&code, 2, 1);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "NanProbeImageInput";
+  test.code = code;
+  test.expected = {0x7fc00001u, 0x7f800000u};
+  test.opcodes = {O::V_MOV_B32, O::IMAGE_LOAD, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.image_width = 4;
+  test.image_height = 1;
+  test.sampled_image_rgba = {0, 0, 0, 0, 0, 0x7fc00001u, 0x7f800000u, 0};
+  test.sampled_image_format = vk::Format::eR32Sfloat;
+  test.sampled_image_dwords_per_pixel = 1;
+  test.sampled_image_view_type = vk::ImageViewType::e2DArray;
+  test.sampled_image_layers = 2;
+  test.user_data = MakeSampledTextureData(Prospero::BufferFormat::k32Float);
+  test.user_data[3] = static_cast<uint32_t>(Prospero::ImageType::kColor1DArray) << 28u;
+  test.has_user_data = true;
+  const auto page = Probe::InputPage(
+      0, 0, static_cast<u32>(ShaderRecompiler::Decoder::ImageDimension::Dim1DArray), false);
+  test.bda_mappings = {{0x100000000ull, 0}};
+  test.bda_accessed = false;
+  constexpr auto last = BufferCache::CACHING_NUMPAGES - 1u;
+  const auto end = LibKernel::Memory::kExtendedMemoryBase + LibKernel::Memory::kExtendedMemorySize;
+  test.faults = {end - ((last + 1u - page) << BufferCache::CACHING_PAGEBITS), {3u << (page % 32u)}};
+  Require(test.name, "report page", BufferCache::PageIndex(test.faults.address) == page, "page and address differ");
+  return test;
+}
+
 // [LAB] A traced shader names the operation that turns 0 * inf into NaN and both operands.
 constexpr const char *NanOriginName = "GraphicsNanProbeOrigin";
 
@@ -60420,6 +60462,10 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     Common::NanProbe::g_enabled = true;
     RunGraphicsCase(&vulkan, GraphicsNanProbeExport());
+    Common::NanProbe::g_input_shaders[0] = 0u;
+    RunCase(&vulkan, NanProbeImageInput());
+    Common::NanProbe::g_input_shaders[0] = 1u;
+    Common::NanProbe::g_trace_operations = true;
     Common::NanProbe::g_traced_shader = 0u;
     RunGraphicsCase(&vulkan, GraphicsNanProbeOrigin());
     return 0;

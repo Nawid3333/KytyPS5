@@ -625,6 +625,8 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 		// [LAB] The probe reports through the fault bitmap.
 		info.uses_dma |=
 		    program.stage == ShaderType::Pixel ||
+		    std::ranges::find(Common::NanProbe::g_input_shaders, program.shader_hash) !=
+		        Common::NanProbe::g_input_shaders.end() ||
 		    std::ranges::any_of(program.blocks, [](const Block* block) {
 			    return std::ranges::any_of(*block, [](const Inst& inst) {
 				    return inst.GetOpcode() == ValueOpcode::ImageWrite;

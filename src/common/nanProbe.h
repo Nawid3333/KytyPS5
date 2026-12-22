@@ -1,6 +1,7 @@
 #ifndef KYTY_COMMON_NAN_PROBE_H_
 #define KYTY_COMMON_NAN_PROBE_H_
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -24,6 +25,23 @@ inline constexpr uint32_t ORIGIN_OPERANDS   = 3;
 inline constexpr uint32_t ORIGIN_KINDS      = OPERAND_KINDS * OPERAND_KINDS * OPERAND_KINDS;
 inline constexpr uint32_t ORIGIN_OPERATIONS = 4096;
 inline constexpr uint32_t FIRST_ORIGIN_PAGE = FIRST_PAGE - ORIGIN_OPERATIONS * ORIGIN_KINDS;
+
+// Naming every operation changes what the driver compiles, so it is off while the inputs are watched.
+inline bool g_trace_operations = false;
+
+// These shaders report each image that gives them a NaN or an infinity. The page itself says shader,
+// image and dimension, so the log names them for shaders of the disk cache too.
+inline std::array<uint64_t, 2> g_input_shaders  = {0x0b61034eb48151b3u, 0x4643536f96dc1c6bu};
+inline constexpr uint32_t                INPUT_IMAGES     = 256;
+inline constexpr uint32_t                INPUT_DIMENSIONS = 16;
+inline constexpr uint32_t INPUT_PAGES = 2u * g_input_shaders.size() * INPUT_IMAGES * INPUT_DIMENSIONS;
+inline constexpr uint32_t FIRST_INPUT_PAGE = FIRST_ORIGIN_PAGE - INPUT_PAGES;
+
+[[nodiscard]] constexpr uint32_t InputPage(uint32_t shader, uint32_t image, uint32_t dimension,
+                                           bool infinity) {
+	return FIRST_INPUT_PAGE + (infinity ? 1u : 0u) +
+	       2u * ((shader * INPUT_IMAGES + image) * INPUT_DIMENSIONS + dimension);
+}
 
 inline std::atomic_bool g_enabled {false};
 

@@ -1412,9 +1412,41 @@ uint32_t OperandKind(EmitterState& state, uint32_t bits) {
 	              ConstantU32(state, 6u), kind);
 }
 
+// Reports a NaN or an infinity among the four register words that a float image read returned.
+void EmitInputProbe(EmitterState& state, uint32_t image, uint32_t dimension, uint32_t bits) {
+	namespace Probe   = Common::NanProbe;
+	const auto shader = std::ranges::find(Probe::g_input_shaders, state.program.shader_hash);
+	if (shader == Probe::g_input_shaders.end() || state.fault_buffer_variable == 0 ||
+	    !Probe::Enabled() || image >= Probe::INPUT_IMAGES || dimension >= Probe::INPUT_DIMENSIONS) {
+		return;
+	}
+	const auto number   = static_cast<uint32_t>(shader - Probe::g_input_shaders.begin());
+	const auto boolean  = TypeBool(state);
+	const auto infinity = ConstantU32(state, 0x7f800000u);
+	auto       nan      = ConstantBool(state, false);
+	auto       inf      = ConstantBool(state, false);
+	for (uint32_t component = 0; component < 4u; component++) {
+		const auto word = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, bits, component);
+		const auto magnitude =
+		    Binary(state, spv::OpBitwiseAnd, TypeU32(state), word, ConstantU32(state, 0x7fffffffu));
+		nan = Binary(state, spv::OpLogicalOr, boolean, nan,
+		             Binary(state, spv::OpUGreaterThan, boolean, magnitude, infinity));
+		inf = Binary(state, spv::OpLogicalOr, boolean, inf,
+		             Binary(state, spv::OpIEqual, boolean, magnitude, infinity));
+	}
+	EmitIfCondition(state, nan, [&] {
+		RecordBdaFault(state, ConstantU32(state, Probe::InputPage(number, image, dimension, false)));
+	});
+	EmitIfCondition(state, inf, [&] {
+		RecordBdaFault(state, ConstantU32(state, Probe::InputPage(number, image, dimension, true)));
+	});
+}
+
 void EmitNanOrigin(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state = ctx.state;
-	if (state.program.shader_hash != Common::NanProbe::g_traced_shader ||
+	if (!Common::NanProbe::g_trace_operations ||
+	    state.program.shader_hash != Common::NanProbe::g_traced_shader ||
 	    state.fault_buffer_variable == 0 || !Common::NanProbe::Enabled() ||
 	    inst.GetType() != IR::Type::F32 || inst.NumArgs() == 0u) {
 		return;

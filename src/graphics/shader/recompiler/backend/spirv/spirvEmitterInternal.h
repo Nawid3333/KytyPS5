@@ -329,6 +329,7 @@ uint32_t EmitSubgroupLocalInvocationId(EmitterState& state);
 // [LAB] A float vector with its NaN components replaced by 0; NaN and infinity are reported.
 uint32_t EmitScrubNan(EmitterState& state, uint32_t value);
 void     EmitNanOrigin(ValueEmitContext& ctx, const IR::Inst& inst);
+void     EmitInputProbe(EmitterState& state, uint32_t image, uint32_t dimension, uint32_t bits);
 
 [[noreturn]] void ExitDescriptorBindingFailure(const EmitterState&       state,
                                                IR::DescriptorBindingKind kind, uint32_t resource,

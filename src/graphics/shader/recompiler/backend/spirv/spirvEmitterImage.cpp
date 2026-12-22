@@ -795,7 +795,11 @@ uint32_t EmitImageResult(ValueEmitContext& ctx, const IR::Inst& inst, const Emit
 		    const auto native = emit(resource, array_index, native_type(resource));
 		    return mixed ? result_bits(resource, native) : native;
 	    });
-	return mixed ? value : result_bits(mem.resource, value);
+	const auto bits = mixed ? value : result_bits(mem.resource, value);
+	if (dref || image.numeric_class == Prospero::TextureNumericClass::Float) {
+		EmitInputProbe(state, mem.resource, static_cast<uint32_t>(image.dimension), bits);
+	}
+	return bits;
 }
 
 // Ordinals outside the table select candidates[0]. Past ordinal 0, a consecutive table is an

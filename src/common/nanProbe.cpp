@@ -40,6 +40,15 @@ void ReportOrigin(uint32_t origin, uint64_t count) {
 	Log::WriteToConsoleAndLog(fmt::format("{}, scan {}\n", text, count));
 }
 
+void ReportInput(uint32_t input, uint64_t count) {
+	const auto dimension = input / 2u % INPUT_DIMENSIONS;
+	const auto image     = input / 2u / INPUT_DIMENSIONS;
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[NAN] {:016x} read {} from image[{}] dimension {}, scan {}\n",
+	    g_input_shaders[image / INPUT_IMAGES], input % 2u != 0u ? "infinity" : "NaN",
+	    image % INPUT_IMAGES, dimension, count));
+}
+
 } // namespace
 
 void Know(std::string_view stage, uint64_t hash) {
@@ -62,13 +71,17 @@ uint32_t KnowOperation(std::string text) {
 }
 
 bool Report(uint64_t page) {
-	if (!Enabled() || page < FIRST_ORIGIN_PAGE || page >= PAGES) {
+	if (!Enabled() || page < FIRST_INPUT_PAGE || page >= PAGES) {
 		return false;
 	}
 	const auto      key = static_cast<uint32_t>(page);
 	std::lock_guard lock(g_mutex);
 	const auto      count = ++g_counts[key];
 	if (!std::has_single_bit(count)) {
+		return true;
+	}
+	if (key < FIRST_ORIGIN_PAGE) {
+		ReportInput(key - FIRST_INPUT_PAGE, count);
 		return true;
 	}
 	if (key < FIRST_PAGE) {
