@@ -332,6 +332,11 @@ bool TextureCache::ReleaseIdleImages(GuestRange requested) {
 	if (lock.owns_lock()) {
 		lock.unlock();
 	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[lab-vram] allocation failed: released {} of {} images not used this frame ({} MB, {} MB "
+	    "in use on the GPU) for 0x{:x} bytes at 0x{:016x}, frame {}\n",
+	    released.size(), candidates.size(), released_size >> 20u, m_total_used_memory >> 20u,
+	    requested.size, requested.address, m_gc_tick));
 	if (released.empty()) {
 		return false;
 	}
