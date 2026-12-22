@@ -194,6 +194,7 @@ static void HwCtxSetDepthMetadataRegister(CommandProcessor& cp, uint32_t, uint32
 static void IgnoreRegister(CommandProcessor&, uint32_t, uint32_t) {}
 
 static void HwCtxSetDepthShadingRateEncodingRegister(CommandProcessor& cp, uint32_t value) {
+	constexpr uint32_t HTILE_PIPE_ALIGNED_BIT = 18;
 	const auto shading_rate_encoding =
 	    KYTY_PM4_GET(value, DB_SHADING_RATE_ENCODING, SHADING_RATE_ENCODING);
 	EXIT_NOT_IMPLEMENTED(shading_rate_encoding > 2u);
@@ -201,6 +202,7 @@ static void HwCtxSetDepthShadingRateEncodingRegister(CommandProcessor& cp, uint3
 	auto& ctx                       = cp.GetCtx();
 	auto  target                    = ctx.GetDepthRenderTarget();
 	target.shading_rate_encoding    = static_cast<uint8_t>(shading_rate_encoding);
+	target.htile_pipe_aligned       = ((value >> HTILE_PIPE_ALIGNED_BIT) & 1u) != 0;
 	ctx.SetDepthRenderTarget(target);
 }
 

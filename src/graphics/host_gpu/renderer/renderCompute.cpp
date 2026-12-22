@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <array>
+#include <fmt/format.h>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -51,11 +52,45 @@ static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::Descriptor
 	return true;
 }
 
-static void RefreshAccessedHtile(RenderContext& context, const ShaderStageRuntime& stage) {
+static void RefreshAccessedHtile(RenderContext& context, const ShaderComputeInputInfo& input,
+                                 uint32_t groups) {
+	const auto&        stage             = input.stage;
+	bool               drawn             = false;
+	bool               seen              = false;
+	uint64_t           base              = 0;
 	for (const auto& buffer: stage.resources->buffers) {
 		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(buffer);
-		context.GetTextureCache().RefreshHtile(descriptor.Base48(), descriptor.GetSize());
+		drawn |= context.GetTextureCache().RefreshHtile(descriptor.Base48(), descriptor.GetSize());
+		if (context.GetTextureCache().TouchesSeenHtile(descriptor.Base48(), descriptor.GetSize())) {
+			seen = true;
+			base = descriptor.Base48();
+		}
 	}
+	const auto& program = stage.module->info;
+	if (!seen ||
+	    !context.GetTextureCache().LogOnce({program.shader_hash, base, groups, drawn, 0}, 2)) {
+		return;
+	}
+	auto text = fmt::format("[HTILE] dispatch drawn={}: CS_{:016x} groups={} threads={}", drawn,
+	                        program.shader_hash, groups, input.threads_num[0]);
+	const auto count = std::min(stage.resources->buffers.size(), program.info.buffers.size());
+	for (size_t i = 0; i < count; i++) {
+		const auto descriptor =
+		    DecodeNativeDescriptor<ShaderBufferResource>(stage.resources->buffers[i]);
+		const auto& use = program.info.buffers[i];
+		text += fmt::format(" [0x{:x}+0x{:x} stride={}{}{}", descriptor.Base48(),
+		                    descriptor.GetSize(), descriptor.Stride(), use.read ? " read" : "",
+		                    use.written ? " written" : "");
+		std::array<uint32_t, 4> words {};
+		const auto bytes = std::min<uint64_t>(descriptor.GetSize(), sizeof(words));
+		if (!use.written && descriptor.Base48() != 0 && bytes != 0 &&
+		    LibKernel::Memory::TryReadBacking(descriptor.Base48(), words.data(), bytes)) {
+			text += fmt::format(" first={:08x} {:08x} {:08x} {:08x}", words[0], words[1], words[2],
+			                    words[3]);
+		}
+		text += "]";
+	}
+	Log::WriteToConsoleAndLog(text + "\n");
 }
 
 bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
@@ -345,7 +380,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
-	RefreshAccessedHtile(m_context, input_info.stage);
+	RefreshAccessedHtile(m_context, input_info, thread_group_x);
 	PrepareBindings(input_info.stage, bindings);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
 		std::copy(std::begin(input_info.dispatch_threads_num), std::end(input_info.dispatch_threads_num),
@@ -488,7 +523,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
-	RefreshAccessedHtile(m_context, input_info.stage);
+	RefreshAccessedHtile(m_context, input_info, 0);
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
 	CacheDmaBases(m_context, input_info.stage);

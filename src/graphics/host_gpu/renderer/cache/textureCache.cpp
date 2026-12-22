@@ -24,10 +24,12 @@
 #include <bit>
 #include <cinttypes>
 #include <cstring>
+#include <fmt/format.h>
 #include <limits>
 #include <mutex>
 #include <span>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
@@ -1431,6 +1433,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			                                    inserted.info.data.size)) {
 				inserted.MarkBufferModified();
 			}
+			LogHtileSharing(inserted.info.data);
 		}
 		auto& image = m_slot_images[result];
 		if (view_mip >= 0) {
@@ -2090,6 +2093,8 @@ void TextureCache::ApplyHtileClears(ImageId id, const ImageDesc& desc, uint32_t 
 	const auto&      view       = desc.view_info;
 	const auto       slice_size = metadata.range.size / desc.info.resources.layers;
 	std::scoped_lock lock {m_lock};
+	auto&            seen = m_seen_htile[metadata.range.address];
+	seen                  = std::max(seen, metadata.range.size);
 	const bool       started = ClearNewHtileSlices(id, metadata, metadata_base_layer, view, clear);
 	const bool       cleared = ClearHtile(
 	    id, metadata,
@@ -2130,6 +2135,20 @@ bool TextureCache::ClearNewHtileSlices(ImageId id, const ImageMetadataInfo& meta
 	const auto [entry, inserted] = m_new_htile.try_emplace(metadata.range.address);
 	auto& [uncleared, clear_aspects, owner] = entry->second;
 	owner                                   = id;
+	if (const auto& image = m_slot_images[id];
+	    inserted && LogOnce({metadata.range.address, image.info.data.address, image.info.extent.width,
+	                         image.info.extent.height, image.info.htile_initial_clear},
+	                        2)) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[HTILE] first bind words=0x{:x}+0x{:x} image=0x{:x}+0x{:x} {}x{} layers={} samples={} "
+		    "format={} slice={} new={} gpu_written={} value={}\n",
+		    metadata.range.address, metadata.range.size, image.info.data.address,
+		    image.info.data.size, image.info.extent.width, image.info.extent.height,
+		    image.info.resources.layers, image.backing.samples,
+		    static_cast<uint32_t>(image.backing.format), first_slice, image.info.htile_initial_clear,
+		    m_buffer_cache.HasGpuDirtyBytes(image.info.data.address, image.info.data.size),
+		    clear.depth));
+	}
 	if (inserted && m_slot_images[id].info.htile_initial_clear) {
 		uncleared.set();
 		clear_aspects = vk::ImageAspectFlagBits::eDepth;
@@ -2172,12 +2191,88 @@ std::map<uint64_t, TextureCache::DrawnHtile> TextureCache::TakeDrawnHtile(uint64
 	return taken;
 }
 
-void TextureCache::RefreshHtile(uint64_t address, uint64_t size) {
+bool TextureCache::TouchesSeenHtile(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
-	if (size == 0) {
+	for (const auto& [words, bytes]: m_seen_htile) {
+		if (words < address + size && address < words + bytes) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool TextureCache::LogOnce(std::array<uint64_t, 5> key, uint32_t times) {
+	constexpr size_t LOGGED_KEYS = 256;
+	const auto       found       = m_logged.find(key);
+	if (found == m_logged.end() && m_logged.size() >= LOGGED_KEYS) {
+		return false;
+	}
+	return m_logged[key]++ < times;
+}
+
+void TextureCache::LogHtileSharing(GuestRange range) {
+	for (const auto& [address, size]: m_seen_htile) {
+		if (address >= range.End() || range.address >= address + size) {
+			continue;
+		}
+		ForEachImageInRegion(address, size, [&, words = address, bytes = size](ImageId,
+		                                                                      Image& image) {
+			const auto& info = image.info;
+			if (LogOnce({words, info.data.address, info.extent.width, info.extent.height,
+			             static_cast<uint64_t>(info.pixel_format)},
+			            1)) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[HTILE] shared words=0x{:x}+0x{:x} with image=0x{:x}+0x{:x} {}x{} format={} "
+				    "tile={} gpu={} buffer={} cpu={}\n",
+				    words, bytes, info.data.address, info.data.size, info.extent.width,
+				    info.extent.height, static_cast<uint32_t>(info.pixel_format),
+				    static_cast<uint32_t>(info.tile_mode), image.IsGpuModified(),
+				    image.IsBufferModified(), image.IsCpuDirty()));
+			}
+		});
+	}
+}
+
+void TextureCache::LogHtileWords(GuestRange words, const Buffer& buffer, uint64_t offset) {
+	if (!LogOnce({words.address, words.size, HTILE_LOG_WORDS, 0, 0}, 3)) {
 		return;
 	}
-	for (const auto& [words, drawn]: TakeDrawnHtile(address, size)) {
+	auto download =
+	    m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download).MapDownload(words.size, 4);
+	download.buffer->CopyFrom(m_scheduler.Current(), buffer, offset, download.offset, words.size);
+	m_scheduler.DeferPriorityOperation([download = std::move(download), words] {
+		download.buffer->Invalidate(download.offset, words.size);
+		std::vector<uint32_t> data(words.size / sizeof(uint32_t));
+		std::memcpy(data.data(), download.mapped, words.size);
+		std::unordered_map<uint32_t, size_t> counts;
+		size_t                               cleared = 0;
+		size_t                               runs    = 0;
+		for (size_t i = 0; i < data.size(); i++) {
+			counts[data[i]]++;
+			cleared += (data[i] & 0xfu) == 0 ? 1 : 0;
+			runs += i == 0 || data[i] != data[i - 1] ? 1 : 0;
+		}
+		std::vector<std::pair<size_t, uint32_t>> common;
+		for (const auto& [word, count]: counts) {
+			common.emplace_back(count, word);
+		}
+		std::ranges::sort(common, std::greater {});
+		auto text = fmt::format("[HTILE] words=0x{:x}+0x{:x} count={} cleared={} distinct={} runs={}",
+		                        words.address, words.size, data.size(), cleared, counts.size(), runs);
+		for (size_t i = 0; i < std::min<size_t>(common.size(), 6); i++) {
+			text += fmt::format(" {:08x}x{}", common[i].second, common[i].first);
+		}
+		Log::WriteToConsoleAndLog(text + "\n");
+	});
+}
+
+bool TextureCache::RefreshHtile(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	if (size == 0) {
+		return false;
+	}
+	const auto taken = TakeDrawnHtile(address, size);
+	for (const auto& [words, drawn]: taken) {
 		const auto known  = m_buffer_cache.KnownHtileClears(words, drawn.size);
 		auto&      image  = m_slot_images[drawn.image];
 		auto       clears = known.value_or(vk::ImageAspectFlagBits::eDepth);
@@ -2196,6 +2291,7 @@ void TextureCache::RefreshHtile(uint64_t address, uint64_t size) {
 		                               drawn.layout);
 		m_buffer_cache.MarkHtileRanges(words, drawn.size);
 	}
+	return !taken.empty();
 }
 
 bool TextureCache::ClearHtile(ImageId id, const ImageMetadataInfo& metadata, GuestRange words,
@@ -2209,6 +2305,18 @@ bool TextureCache::ClearHtile(ImageId id, const ImageMetadataInfo& metadata, Gue
 	const bool keeps_stencil =
 	    metadata.stencil_compressed && !(range.aspectMask & vk::ImageAspectFlagBits::eStencil);
 	auto& image = m_slot_images[id];
+	LogHtileSharing(words);
+	if (LogOnce({words.address, known.has_value(), image.info.extent.width,
+	             static_cast<uint64_t>(image.backing.format), range.baseMipLevel},
+	            2)) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[HTILE] clear words=0x{:x}+0x{:x} by={} image=0x{:x} {}x{} layers={} samples={} "
+		    "format={} level={} slice={} aspects=0x{:x} value={}\n",
+		    words.address, words.size, known ? "known fill" : "tiles", image.info.data.address,
+		    image.info.extent.width, image.info.extent.height, image.info.resources.layers,
+		    image.backing.samples, static_cast<uint32_t>(image.backing.format), range.baseMipLevel,
+		    first_slice, static_cast<uint32_t>(range.aspectMask), clear.depth));
+	}
 	if (known) {
 		range.aspectMask &= *known;
 		vk::ClearValue value {};
@@ -2227,6 +2335,7 @@ bool TextureCache::ClearHtile(ImageId id, const ImageMetadataInfo& metadata, Gue
 		}
 		const auto slice_size       = words.size / range.layerCount;
 		const auto [buffer, offset] = m_buffer_cache.ObtainBuffer(words.address, words.size, false);
+		LogHtileWords(words, *buffer, offset);
 		for (uint32_t layer = 0; layer < range.layerCount; layer++) {
 			m_blit_helper.ClearHtileTiles(m_slot_images[id], range.baseArrayLayer + layer,
 			                              {buffer->Handle(), offset + slice_size * layer,

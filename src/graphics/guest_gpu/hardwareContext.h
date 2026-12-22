@@ -189,6 +189,7 @@ struct DepthRenderTarget {
 	uint64_t stencil_write_base_addr = 0;
 	uint64_t htile_data_base_addr    = 0;
 	uint8_t  shading_rate_encoding   = 0;
+	bool     htile_pipe_aligned      = false;
 };
 
 struct RenderControl {

@@ -83,7 +83,9 @@ public:
 
 	void ApplyHtileClears(ImageId id, const ImageDesc& desc, uint32_t metadata_base_layer,
 	                      const vk::ClearDepthStencilValue& clear, bool writes_depth);
-	void RefreshHtile(uint64_t address, uint64_t size);
+	bool RefreshHtile(uint64_t address, uint64_t size);
+	[[nodiscard]] bool LogOnce(std::array<uint64_t, 5> key, uint32_t times);
+	[[nodiscard]] bool TouchesSeenHtile(uint64_t address, uint64_t size);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
@@ -296,6 +298,12 @@ private:
 	std::vector<WriteBack>                            m_write_backs;
 	std::map<uint64_t, NewHtile>                      m_new_htile;
 	std::map<uint64_t, DrawnHtile>                    m_drawn_htile;
+
+	static constexpr uint64_t HTILE_LOG_WORDS = 1;
+	void LogHtileSharing(GuestRange range);
+	void LogHtileWords(GuestRange words, const Buffer& buffer, uint64_t offset);
+	std::map<uint64_t, uint64_t>                m_seen_htile;
+	std::map<std::array<uint64_t, 5>, uint32_t> m_logged;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;

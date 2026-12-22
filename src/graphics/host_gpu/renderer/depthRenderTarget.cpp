@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -21,6 +22,8 @@
 #include <array>
 #include <cstdarg>
 #include <cstdio>
+#include <fmt/format.h>
+#include <unordered_set>
 
 namespace Libs::Graphics {
 
@@ -311,6 +314,23 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 			                          .reference = sm.stencil_testval_bf});
 		} else {
 			r.stencil_back = r.stencil_front;
+		}
+	}
+	if (r.desc.info.metadata.kind == ImageMetadataKind::Htile) {
+		constexpr size_t                    LOGGED_TARGETS = 48;
+		static std::unordered_set<uint64_t> logged;
+		const auto key = z.htile_data_base_addr ^ (uint64_t {r.desc.info.extent.width} << 48u);
+		if (logged.size() < LOGGED_TARGETS && logged.insert(key).second) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[HTILE] target words=0x{:x}+0x{:x} depth=0x{:x} stencil=0x{:x} {}x{} slices={}-{} "
+			    "samples={} pipe_aligned={} stencil_in_words={} lowest_base={} clear={} "
+			    "z_info=0x{:x}\n",
+			    z.htile_data_base_addr, r.desc.info.metadata.range.size, z.z_write_base_addr,
+			    z.stencil_write_base_addr, r.desc.info.extent.width, r.desc.info.extent.height,
+			    z.depth_view.slice_start, z.depth_view.slice_max, r.desc.info.samples,
+			    z.htile_pipe_aligned, r.desc.info.metadata.stencil_compressed,
+			    r.desc.info.metadata.htile_lowest_base, r.depth_clear_value,
+			    static_cast<uint32_t>(z.z_info.format)));
 		}
 	}
 	m_context.GetTextureCache().ApplyHtileClears(r.image_id, r.desc, z.depth_view.slice_start,
