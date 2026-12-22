@@ -32,10 +32,13 @@
 #include "graphics/host_gpu/renderer/cache/speedLog.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <fmt/format.h>
 #include <limits>
+#include <mutex>
+#include <set>
 #include <span>
 #include <vector>
 
@@ -682,14 +685,33 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	const auto alignment = desc.info.DataAlignment();
 	if (desc.info.data.size == 0 || alignment == 0 ||
 	    (address & (static_cast<uint64_t>(alignment) - 1u)) != 0) {
-		static std::atomic<uint32_t> lab_unaligned {0};
-		if (lab_unaligned.fetch_add(1) < 64u) {
+		static std::mutex                        lab_mutex;
+		static std::set<std::array<uint32_t, 8>> lab_logged;
+		std::array<uint32_t, 8>                  words {};
+		std::copy_n(descriptor.fields, words.size(), words.begin());
+		const std::scoped_lock lock {lab_mutex};
+		if (lab_logged.size() < 64u && lab_logged.insert(words).second) {
+			TileTextureElementLayout element {};
+			(void)TileGetTextureElementLayout(format, element);
+			const auto level  = base_level > max_mip ? base_level : 0u;
+			const auto blocks = [level](uint32_t texels, uint32_t texel_size) {
+				return uint64_t {(std::max(texels >> level, 1u) + texel_size - 1u) / texel_size};
+			};
+			const uint64_t block        = desc.info.tiling.block.block_size;
+			const auto     block_offset = block != 0 ? address & (block - 1u) : 0u;
 			Log::WriteToConsoleAndLog(fmt::format(
-			    "[TABLE] texture skipped, size or alignment: address=0x{:x} size=0x{:x} alignment=0x{:x} "
-			    "tiled={} {}x{}x{} levels={} layers={} format={} tile={} heap={}\n",
+			    "[TABLE] texture skipped, size or alignment: address=0x{:x} size=0x{:x} "
+			    "alignment=0x{:x} tiled={} {}x{}x{} levels={} layers={} format={} tile={} "
+			    "heap={} base={} last={} max={} level={} level_bytes=0x{:x} block=0x{:x} "
+			    "block_offset=0x{:x} block_aligned={} "
+			    "words={:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x}\n",
 			    address, desc.info.data.size, alignment, desc.info.IsTiled(), width, height, depth,
 			    levels, image_layers, static_cast<uint32_t>(format), static_cast<uint32_t>(tile),
-			    resource.heap));
+			    resource.heap, base_level, last_level, max_mip, level,
+			    blocks(width, element.texel_width) * blocks(height, element.texel_height) *
+			        element.bytes,
+			    block, block_offset, block != 0 && block_offset == 0, words[0], words[1], words[2],
+			    words[3], words[4], words[5], words[6], words[7]));
 		}
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
