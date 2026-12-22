@@ -12,6 +12,7 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/frameCensus.h"
 #include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -26,6 +27,7 @@
 #include <bit>
 #include <cinttypes>
 #include <cstring>
+#include <fmt/format.h>
 #include <limits>
 #include <mutex>
 #include <span>
@@ -1563,6 +1565,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			     "contents\n");
 		}
 	}
+	if (result && (desc.type == BindingType::Storage || desc.type == BindingType::RenderTarget)) {
+		FrameCensus::NoteWritten(result.index);
+	}
 	return result;
 }
 
@@ -1645,6 +1650,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
+	FrameCensus::NoteWritten(id.index);
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
 		EXIT("TextureCache: color target requires rediscovery before final acquisition\n");
 	}
@@ -2358,6 +2364,11 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
+	if (FrameCensus::Due(tick)) {
+		CaptureFrameCensus(tick);
+	} else {
+		(void)FrameCensus::TakeWritten();
+	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
@@ -2440,6 +2451,69 @@ bool TextureCache::DownloadQueuedImages() {
 	}
 	m_download_images.clear();
 	return downloaded;
+}
+
+void TextureCache::CaptureFrameCensus(uint64_t frame) {
+	const auto written = FrameCensus::TakeWritten();
+	if (!m_scheduler.Active()) {
+		Log::WriteToConsoleAndLog("[FRAME] no active command buffer; capture skipped\n");
+		return;
+	}
+	uint64_t total    = 0;
+	uint32_t captured = 0;
+	uint32_t skipped  = 0;
+	for (const auto index: written) {
+		const ImageId id {index};
+		const auto*   found = m_slot_images.try_get(id);
+		if (found == nullptr || !found->registered) {
+			continue;
+		}
+		auto&       image   = m_slot_images[id];
+		const auto& backing = image.backing;
+		if (image.depth_id || image.info.IsDepth() || image.info.IsBlock() || backing.samples != 1 ||
+		    backing.image_type != vk::ImageType::e2D || backing.image == nullptr ||
+		    backing.extent.width < FrameCensus::MinImageSide ||
+		    backing.extent.height < FrameCensus::MinImageSide) {
+			continue;
+		}
+		const uint64_t texel = vk::blockSize(backing.format);
+		const uint64_t size  = uint64_t {backing.extent.width} * backing.extent.height * texel;
+		if (size == 0 || total + size > FrameCensus::MaxCaptureBytes) {
+			skipped++;
+			continue;
+		}
+		total += size;
+		auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
+		                    .MapDownload(size, std::max<uint64_t>(texel, 16));
+		vk::BufferImageCopy copy {};
+		copy.bufferOffset     = download.offset;
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		copy.imageExtent      = {backing.extent.width, backing.extent.height, 1};
+		image.Download({&copy, 1}, download.buffer->Handle(), download.offset, size);
+		vk::BufferMemoryBarrier barrier {};
+		barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+		barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.buffer              = download.buffer->Handle();
+		barrier.offset              = download.offset;
+		barrier.size                = size;
+		m_scheduler.EndRendering();
+		m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1,
+		                                               &barrier, 0, nullptr);
+		m_scheduler.DeferPriorityOperation(
+		    [download = std::move(download), frame, capture = captured, address = image.info.data.address,
+		     format = backing.format, width = backing.extent.width, height = backing.extent.height, size,
+		     writer = FrameCensus::WriterOf(index)] {
+			    download.buffer->Invalidate(download.offset, size);
+			    FrameCensus::LogImage(frame, capture, address, format, width, height, writer,
+			                          {download.mapped, static_cast<size_t>(size)});
+		    });
+		captured++;
+	}
+	Log::WriteToConsoleAndLog(fmt::format("[FRAME] capture frame={} images={} skipped={} bytes={}\n", frame,
+	                                      captured, skipped, total));
 }
 
 } // namespace Libs::Graphics

@@ -275,6 +275,7 @@ private:
 
 	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool evicted = false);
 	[[nodiscard]] bool DownloadQueuedImages();
+	void CaptureFrameCensus(uint64_t frame);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
