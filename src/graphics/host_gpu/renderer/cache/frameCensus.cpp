@@ -13,6 +13,7 @@
 #include <fmt/chrono.h>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <string_view>
@@ -92,11 +93,11 @@ struct Level {
 	}
 };
 
-// Means over the window around a tile: one band period high, as wide less one.
+// Means over the window around a tile: one period of bands high, as wide less one.
 class WindowSums {
 public:
-	WindowSums(std::span<const double> values, uint32_t width, uint32_t height)
-	    : m_width(width), m_height(height),
+	WindowSums(std::span<const double> values, uint32_t width, uint32_t height, uint32_t period)
+	    : m_width(width), m_height(height), m_half(period / 2),
 	      m_sums((size_t {width} + 1) * (size_t {height} + 1), 0.0) {
 		for (uint32_t y = 0; y < height; y++) {
 			double row = 0.0;
@@ -107,17 +108,15 @@ public:
 		}
 	}
 	[[nodiscard]] double Mean(uint32_t x, uint32_t y) const {
-		const uint32_t left   = x - std::min(x, Half - 1);
-		const uint32_t top    = y - std::min(y, Half);
-		const uint32_t right  = std::min(x + Half, m_width);
-		const uint32_t bottom = std::min(y + Half, m_height);
+		const uint32_t left   = x - std::min(x, m_half - 1);
+		const uint32_t top    = y - std::min(y, m_half);
+		const uint32_t right  = std::min(x + m_half, m_width);
+		const uint32_t bottom = std::min(y + m_half, m_height);
 		return (Sum(right, bottom) - Sum(left, bottom) - Sum(right, top) + Sum(left, top)) /
 		       (static_cast<double>(right - left) * (bottom - top));
 	}
 
 private:
-	static constexpr uint32_t Half = BandPeriod / 2;
-
 	[[nodiscard]] double& Sum(uint32_t x, uint32_t y) {
 		return m_sums[size_t {y} * (size_t {m_width} + 1) + x];
 	}
@@ -127,8 +126,71 @@ private:
 
 	uint32_t            m_width;
 	uint32_t            m_height;
+	uint32_t            m_half;
 	std::vector<double> m_sums; // of all tiles above and left
 };
+
+[[nodiscard]] Bands FindBands(std::span<const double> values, uint32_t width, uint32_t height,
+                              uint32_t period) {
+	constexpr uint32_t MinPeriods  = 4;
+	constexpr double   MinArea     = 0.25; // of a period, in windows that can be judged
+	constexpr double   MinOccupied = 0.5;  // of a window's tiles; fewer show an object, not a field
+	constexpr double   EmptyFraction = 0.02; // of the mean
+	constexpr double   DipFraction   = 0.7;  // of the window's mean
+	const uint32_t     periods       = height / period;
+	const size_t       size          = size_t {width} * height;
+	if (periods < MinPeriods || values.size() < size) {
+		return {};
+	}
+	const auto   end = values.begin() + static_cast<std::ptrdiff_t>(size);
+	const double empty =
+	    std::accumulate(values.begin(), end, 0.0) / static_cast<double>(size) * EmptyFraction;
+	const WindowSums    sums(values, width, height, period);
+	std::vector<double> occupied(size);
+	std::transform(values.begin(), end, occupied.begin(),
+	               [empty](double value) { return value > empty ? 1.0 : 0.0; });
+	const WindowSums occupied_sums(occupied, width, height, period);
+	// The share of dark tiles in each row of each period that can be judged.
+	std::vector<std::vector<double>> shares;
+	std::vector<double>              total(period, 0.0);
+	for (uint32_t first = 0; first < periods * period; first += period) {
+		std::vector<double> share(period, 0.0);
+		uint64_t            judged = 0;
+		for (uint32_t row = 0; row < period; row++) {
+			const uint32_t y    = first + row;
+			uint32_t       lit  = 0;
+			uint32_t       dark = 0;
+			for (uint32_t x = 0; x < width; x++) {
+				if (occupied_sums.Mean(x, y) < MinOccupied) {
+					continue;
+				}
+				lit++;
+				dark += values[size_t {y} * width + x] < sums.Mean(x, y) * DipFraction ? 1u : 0u;
+			}
+			judged += lit;
+			share[row] = lit == 0 ? 0.0 : static_cast<double>(dark) / lit;
+		}
+		if (static_cast<double>(judged) >= MinArea * period * width) {
+			std::transform(total.begin(), total.end(), share.begin(), total.begin(),
+			               std::plus<> {});
+			shares.push_back(std::move(share));
+		}
+	}
+	if (shares.size() < MinPeriods) {
+		return {};
+	}
+	// A dark object darkens one or two periods, a band all of them: the median tells them apart.
+	const auto          darkest  = std::max_element(total.begin(), total.end()) - total.begin();
+	const auto          clearest = std::min_element(total.begin(), total.end()) - total.begin();
+	std::vector<double> spreads;
+	for (const auto& share: shares) {
+		spreads.push_back(share[darkest] - share[clearest]);
+	}
+	std::sort(spreads.begin(), spreads.end());
+	return {.spread = std::max(0.0, spreads[(spreads.size() - 1) / 2]),
+	        .row    = static_cast<uint32_t>(darkest),
+	        .period = period};
+}
 
 [[nodiscard]] std::vector<uint32_t> ShownSlices(uint32_t depth) {
 	const uint32_t        last = depth - 1;
@@ -195,6 +257,9 @@ template <typename Name>
 
 [[nodiscard]] Stats Merge(std::span<const Stats> slices) {
 	Stats all = slices.front();
+	for (uint32_t c = 0; c < 4; c++) {
+		all.mean[c] *= static_cast<double>(all.finite[c]);
+	}
 	for (const auto& slice: slices.subspan(1)) {
 		all.decoded &= slice.decoded;
 		all.texels += slice.texels;
@@ -205,16 +270,20 @@ template <typename Name>
 		all.dark_tiles += slice.dark_tiles;
 		all.zero_tiles += slice.zero_tiles;
 		for (uint32_t c = 0; c < all.channels; c++) {
-			all.low[c]  = std::min(all.low[c], slice.low[c]);
-			all.high[c] = std::max(all.high[c], slice.high[c]);
-			all.mean[c] += slice.mean[c];
+			if (slice.finite[c] != 0) {
+				all.low[c] = all.finite[c] == 0 ? slice.low[c] : std::min(all.low[c], slice.low[c]);
+				all.high[c] =
+				    all.finite[c] == 0 ? slice.high[c] : std::max(all.high[c], slice.high[c]);
+			}
+			all.mean[c] += slice.mean[c] * static_cast<double>(slice.finite[c]);
+			all.finite[c] += slice.finite[c];
 		}
 		if (slice.bands.spread > all.bands.spread) {
 			all.bands = slice.bands;
 		}
 	}
-	for (auto& mean: all.mean) {
-		mean /= static_cast<double>(slices.size());
+	for (uint32_t c = 0; c < 4; c++) {
+		all.mean[c] /= static_cast<double>(std::max(all.finite[c], uint64_t {1}));
 	}
 	return all;
 }
@@ -284,9 +353,12 @@ bool DecodeTexel(vk::Format format, const uint8_t* texel, std::array<double, 4>&
 		case vk::Format::eR8G8Srgb:
 		case vk::Format::eR8G8B8A8Unorm:
 		case vk::Format::eR8G8B8A8Srgb:
+			return each(uint8_t {}, [](uint8_t raw) { return raw / 255.0; });
 		case vk::Format::eB8G8R8A8Unorm:
 		case vk::Format::eB8G8R8A8Srgb:
-			return each(uint8_t {}, [](uint8_t raw) { return raw / 255.0; });
+			each(uint8_t {}, [](uint8_t raw) { return raw / 255.0; });
+			std::swap(out[0], out[2]);
+			return true;
 		case vk::Format::eR8Snorm:
 		case vk::Format::eR8G8Snorm:
 		case vk::Format::eR8G8B8A8Snorm:
@@ -324,6 +396,9 @@ bool DecodeTexel(vk::Format format, const uint8_t* texel, std::array<double, 4>&
 			channels     = 4;
 			out          = {(v & 0x3ffu) / 1023.0, ((v >> 10u) & 0x3ffu) / 1023.0,
 			                ((v >> 20u) & 0x3ffu) / 1023.0, (v >> 30u) / 3.0};
+			if (format == vk::Format::eA2R10G10B10UnormPack32) {
+				std::swap(out[0], out[2]);
+			}
 			return true;
 		}
 		case vk::Format::eB10G11R11UfloatPack32: {
@@ -349,7 +424,6 @@ Stats Analyze(vk::Format format, uint32_t width, uint32_t height, std::span<cons
 	const size_t                       tiles   = size_t {tiles_x} * tiles_y;
 	std::array<std::vector<double>, 4> tile_values;
 	std::vector<uint8_t>               tile_used(tiles, 0);
-	std::array<uint64_t, 4>            finite {};
 	std::array<uint64_t, ZeroRows>     zero_rows {};
 	tile_values.fill(std::vector<double>(tiles, 0.0));
 	stats.low.fill(std::numeric_limits<double>::max());
@@ -372,7 +446,7 @@ Stats Analyze(vk::Format format, uint32_t width, uint32_t height, std::span<cons
 				if (!std::isfinite(value[c])) {
 					continue;
 				}
-				finite[c]++;
+				stats.finite[c]++;
 				stats.mean[c] += value[c];
 				stats.low[c]  = std::min(stats.low[c], value[c]);
 				stats.high[c] = std::max(stats.high[c], value[c]);
@@ -389,10 +463,10 @@ Stats Analyze(vk::Format format, uint32_t width, uint32_t height, std::span<cons
 	stats.texels  = uint64_t {width} * height;
 	stats.tiles   = static_cast<uint32_t>(tiles);
 	for (uint32_t c = 0; c < 4; c++) {
-		if (finite[c] == 0) {
+		if (stats.finite[c] == 0) {
 			stats.low[c] = stats.high[c] = 0.0;
 		} else {
-			stats.mean[c] /= static_cast<double>(finite[c]);
+			stats.mean[c] /= static_cast<double>(stats.finite[c]);
 		}
 	}
 	for (uint32_t row = 0; row < std::min(height, ZeroRows); row++) {
@@ -432,63 +506,14 @@ Stats Analyze(vk::Format format, uint32_t width, uint32_t height, std::span<cons
 }
 
 Bands FindBands(std::span<const double> values, uint32_t width, uint32_t height) {
-	constexpr uint32_t MinPeriods  = 4;
-	constexpr double   MinArea     = 0.25; // of a period, in windows that can be judged
-	constexpr double   MinOccupied = 0.5;  // of a window's tiles; fewer show an object, not a field
-	constexpr double   EmptyFraction = 0.02; // of the mean
-	constexpr double   DipFraction   = 0.7;  // of the window's mean
-	const uint32_t     periods       = height / BandPeriod;
-	const size_t       size          = size_t {width} * height;
-	if (periods < MinPeriods || values.size() < size) {
-		return {};
-	}
-	const double        empty = std::accumulate(values.begin(), values.begin() + size, 0.0) /
-	                            static_cast<double>(size) * EmptyFraction;
-	const WindowSums    sums(values, width, height);
-	std::vector<double> occupied(size);
-	std::transform(values.begin(), values.begin() + size, occupied.begin(),
-	               [empty](double value) { return value > empty ? 1.0 : 0.0; });
-	const WindowSums occupied_sums(occupied, width, height);
-	// The share of dark tiles in each row of each period that can be judged.
-	std::vector<std::array<double, BandPeriod>> shares;
-	std::array<double, BandPeriod>              total {};
-	for (uint32_t period = 0; period < periods; period++) {
-		std::array<double, BandPeriod> share {};
-		uint64_t                       judged = 0;
-		for (uint32_t row = 0; row < BandPeriod; row++) {
-			const uint32_t y    = period * BandPeriod + row;
-			uint32_t       lit  = 0;
-			uint32_t       dark = 0;
-			for (uint32_t x = 0; x < width; x++) {
-				if (occupied_sums.Mean(x, y) < MinOccupied) {
-					continue;
-				}
-				lit++;
-				dark += values[size_t {y} * width + x] < sums.Mean(x, y) * DipFraction ? 1u : 0u;
-			}
-			judged += lit;
-			share[row] = lit == 0 ? 0.0 : static_cast<double>(dark) / lit;
-		}
-		if (static_cast<double>(judged) >= MinArea * BandPeriod * width) {
-			shares.push_back(share);
-			for (uint32_t row = 0; row < BandPeriod; row++) {
-				total[row] += share[row];
-			}
+	Bands strongest;
+	for (const auto period: BandPeriods) {
+		const auto bands = FindBands(values, width, height, period);
+		if (bands.spread > strongest.spread) {
+			strongest = bands;
 		}
 	}
-	if (shares.size() < MinPeriods) {
-		return {};
-	}
-	// A dark object darkens one or two periods, a band all of them: the median tells them apart.
-	const auto          darkest  = std::max_element(total.begin(), total.end()) - total.begin();
-	const auto          clearest = std::min_element(total.begin(), total.end()) - total.begin();
-	std::vector<double> spreads;
-	for (const auto& share: shares) {
-		spreads.push_back(share[darkest] - share[clearest]);
-	}
-	std::sort(spreads.begin(), spreads.end());
-	return {.spread = std::max(0.0, spreads[(spreads.size() - 1) / 2]),
-	        .row    = static_cast<uint32_t>(darkest)};
+	return strongest;
 }
 
 uint64_t CountOutside(vk::Format format, vk::Extent3D above, std::span<const uint8_t> above_data,
@@ -566,6 +591,18 @@ Picture MakeMarks(vk::Format format, vk::Extent3D extent, std::span<const uint8_
 			    }
 		    }
 	    });
+}
+
+std::string RawTexels(vk::Format format, vk::Extent3D extent, std::span<const uint8_t> data) {
+	const size_t texel_size = vk::blockSize(format);
+	std::string  rows;
+	for (size_t texel = 0; texel < size_t {extent.width} * extent.height; texel++) {
+		for (size_t byte = texel_size; byte-- > 0;) {
+			fmt::format_to(std::back_inserter(rows), "{:02x}", data[texel * texel_size + byte]);
+		}
+		rows += (texel + 1) % extent.width == 0 ? '\n' : ' ';
+	}
+	return rows;
 }
 
 std::vector<Writer> Writers(const FrameUse& use, const UsedImage& image) {
@@ -778,6 +815,7 @@ void Analyst::OpenFolder() {
 	m_folder = m_root / fmt::format("run_{:%Y%m%d_%H%M%S}", utc);
 	std::filesystem::create_directories(m_folder, error);
 	m_lines.open(m_folder / "census.txt", std::ios::binary | std::ios::app);
+	m_texels.open(m_folder / "texels.txt", std::ios::binary | std::ios::app);
 	Line(fmt::format("[FRAME] {} | {} | {:%Y-%m-%d %H:%M:%S} UTC\n", KYTY_BUILD_LABEL,
 	                 Common::DbgReportGame(), utc));
 }
@@ -843,10 +881,14 @@ void Analyst::Run(const Capture& capture) {
 
 void Analyst::ReportShot(const Capture& capture, const Shot& shot,
                          std::span<const Writer> writers) {
-	const auto&        image      = capture.use.images[shot.image];
-	const auto         data       = capture.data.subspan(shot.offset, shot.size);
-	const auto         slice_size = shot.size / shot.extent.depth;
-	const auto         place      = Describe(capture, image, shot);
+	const auto& image      = capture.use.images[shot.image];
+	const auto  data       = capture.data.subspan(shot.offset, shot.size);
+	const auto  slice_size = shot.size / shot.extent.depth;
+	const auto  place      = Describe(capture, image, shot);
+	if (!image.volume && std::max(shot.extent.width, shot.extent.height) <= RawMaxSide) {
+		m_texels << fmt::format("[TEXELS] {} order={}\n", place, image.order)
+		         << RawTexels(image.format, shot.extent, data) << std::flush;
+	}
 	std::vector<Stats> slices;
 	for (uint32_t z = 0; z < shot.extent.depth; z++) {
 		slices.push_back(Analyze(image.format, shot.extent.width, shot.extent.height,
@@ -887,18 +929,19 @@ void Analyst::ReportShot(const Capture& capture, const Shot& shot,
 		return slice.bands.spread >= BandSpread;
 	});
 	Line(fmt::format("[FRAME] {} texels={} nan={} inf={} zero={} dark_tiles={}/{} zero_tiles={} "
-	                 "bands={:.2f}@{} banded={}/{} outside={}{} picture={} marks={} {}\n",
+	                 "bands={:.2f}@{}/{} banded={}/{} outside={}{} picture={} marks={} {}\n",
 	                 place, stats.texels, stats.nan, stats.inf, stats.zero, stats.dark_tiles,
-	                 stats.tiles, stats.zero_tiles, stats.bands.spread, stats.bands.row, banded,
-	                 slices.size(), outside, Values(stats), picture, marks, Trail(image, writers)));
+	                 stats.tiles, stats.zero_tiles, stats.bands.spread, stats.bands.row,
+	                 stats.bands.period, banded, slices.size(), outside, Values(stats), picture,
+	                 marks, Trail(image, writers)));
 	for (size_t z = 0; z < slices.size() && image.volume; z++) {
 		const auto& slice = slices[z];
 		Line(fmt::format(
 		         "[FRAME] slice frame={} image=0x{:010x} order={} level={} z={} nan={} inf={} "
-		         "zero={} zero_rows={:.2f} bands={:.2f}@{}{}\n",
+		         "zero={} zero_rows={:.2f} bands={:.2f}@{}/{}{}\n",
 		         capture.frame, image.address, image.order, shot.level, z, slice.nan, slice.inf,
 		         slice.zero, fmt::join(slice.zero_rows, "/"), slice.bands.spread, slice.bands.row,
-		         Values(slice)),
+		         slice.bands.period, Values(slice)),
 		     false);
 	}
 }

@@ -110,6 +110,10 @@
       write("pyramid", 0, Prospero::BufferFormat::k32Float, vk::Format::eR32Sfloat, {64, 32, 1}, 1,
             Prospero::TileMode::kStandard64KB, false, pyramid);
 
+      std::vector<u32> mask(11 * 7);
+      for (u32 i = 0; i < mask.size(); ++i) mask[i] = 0x100000 * (i / 11) + i % 11;
+      write("tile mask", 0xc0000, Prospero::BufferFormat::k32UInt, vk::Format::eR32Uint, {11, 7, 1}, 1,
+            linear, false, {mask});
       const auto pattern = [](u32 count, u32 seed) {
         std::vector<u32> texels(count);
         for (u32 i = 0; i < count; ++i) texels[i] = (i + seed) * 2654435761u;
@@ -179,21 +183,28 @@
       std::snprintf(writer, sizeof(writer), "CS_%016" PRIx64, static_cast<uint64_t>(hash));
       const std::string shader = writer;
       for (const auto &line : std::vector<std::string>{
-               "[FRAME] capture frame=600 images=5 shots=9 left=0 passes=5 ",
+               "[FRAME] capture frame=600 images=6 shots=10 left=0 passes=6 ",
                " 64x32 R32Sfloat level=0/4 layers=1 writer=CS_0000000000000001 texels=2048 nan=0 inf=0 zero=0 ",
                " 16x8 R32Sfloat level=2/4 layers=1 writer=CS_0000000000000001 texels=128 nan=0 inf=0 zero=1 ",
                " outside=1 c0=0/",
                " 8x4 R32Sfloat level=3/4 ",
                " 37x19 B10G11R11UfloatPack32 level=0/1 ",
                " 24x24 A2B10G10R10UnormPack32 level=0/1 layers=2 ",
-               " 20x12x9 R16G16B16A16Sfloat level=0/2 layers=1 writer=CS_0000000000000004 texels=2160 nan=1 inf=1 zero=40 ",
-               " 10x6x4 R16G16B16A16Sfloat level=1/2 layers=1 writer=CS_0000000000000004 texels=240 nan=0 inf=0 zero=0 ",
+               " 20x12x9 R16G16B16A16Sfloat level=0/2 layers=1 writer=CS_0000000000000005 texels=2160 nan=1 inf=1 zero=40 ",
+               " 10x6x4 R16G16B16A16Sfloat level=1/2 layers=1 writer=CS_0000000000000005 texels=240 nan=0 inf=0 zero=0 ",
                " level=0 z=3 nan=1 inf=0 zero=0 ", " level=0 z=4 nan=0 inf=1 zero=0 ",
                " level=0 z=8 nan=0 inf=0 zero=40 zero_rows=0.00/0.00/1.00/0.00/0.00/0.00/0.00/0.00 ",
                " 4x4x4 R32Uint level=0/1 layers=1 writer=" + shader + " texels=64 nan=0 inf=0 zero=0 ",
-               " step=4 " + shader + " passes=1 reads=0x0206df0000:4x4:R32Uint\n"}) {
+               " step=5 " + shader + " passes=1 reads=0x0206df0000:4x4:R32Uint\n"}) {
         Require(name, "lines", lines.find(line) != std::string::npos, "census.txt lacks \"" + line + "\":\n" + lines);
       }
+      std::ifstream raw(folder / "texels.txt", std::ios::binary);
+      const std::string texels{std::istreambuf_iterator<char>(raw), {}};
+      Require(name, "raw texels",
+              texels.find(" 11x7 R32Uint level=0/1 layers=1 writer=CS_0000000000000002 order=1\n"
+                          "00000000 00000001 00000002 ") != std::string::npos &&
+                  texels.find(" 00600009 0060000a\n") != std::string::npos,
+              "texels.txt lacks the rows of the tile mask");
       context.UnmapMemory(base, size);
       scheduler.Finish();
     });
