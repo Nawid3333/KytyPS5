@@ -132,6 +132,17 @@ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 	return true;
 }
 
+[[nodiscard]] FrameCensus::UsedImage CensusImage(ImageId id, const Image& image) {
+	return {.index   = id.index,
+	        .serial  = image.serial,
+	        .address = image.info.data.address,
+	        .format  = image.backing.format,
+	        .extent  = image.backing.extent,
+	        .levels  = image.backing.mip_levels,
+	        .layers  = image.backing.layers,
+	        .volume  = image.backing.image_type == vk::ImageType::e3D};
+}
+
 } // namespace
 
 TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler,
@@ -590,7 +601,10 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		destination.MarkGpuModified();
 	}
 	destination.ClearBufferModified();
-	m_census.NoteCopied(destination_id.index, destination.serial, source.serial);
+	if (m_census.Recording()) {
+		m_census.NoteCopied(CensusImage(destination_id, destination),
+		                    CensusImage(source_id, source));
+	}
 }
 
 void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint32_t mip,
@@ -606,7 +620,10 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 		EXIT("TextureCache: invalid mip-copy ownership or sample count\n");
 	}
 	destination.CopyMip(source, mip, layer);
-	m_census.NoteCopied(destination_id.index, destination.serial, source.serial);
+	if (m_census.Recording()) {
+		m_census.NoteCopied(CensusImage(destination_id, destination),
+		                    CensusImage(source_id, source));
+	}
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
 	}
@@ -1053,6 +1070,9 @@ void TextureCache::InitializeImage(ImageId id) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
 		UploadImage(image, *source, source_offset);
+		if (image.IsBufferModified() || image.IsGpuModified()) {
+			NoteCensusWrite(id, image.IsBufferModified() ? "buffer" : "memory");
+		}
 		image.ClearBufferModified();
 	}
 	image.RefreshComplete();
@@ -1170,7 +1190,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 					}
 				}
 				command.endRendering();
-				m_census.NoteWritten(id.index, image.serial, "clear");
+				NoteCensusWrite(id, "clear");
 				CommitGpuWrite(image);
 				return;
 			}
@@ -1529,9 +1549,13 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 		}
 	}
 	switch (desc.type) {
-		case BindingType::Texture: break;
+		case BindingType::Texture:
+			if (m_census.Recording()) {
+				m_census.NoteRead(CensusImage(id, image));
+			}
+			break;
 		case BindingType::Storage:
-			m_census.NoteWritten(id.index, image.serial);
+			NoteCensusWrite(id);
 			CommitGpuWrite(image);
 			TrackImageDownload(id, image);
 			if (first_write) {
@@ -1549,10 +1573,10 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
 		EXIT("TextureCache: color target requires rediscovery before final acquisition\n");
 	}
-	m_census.NoteWritten(id.index, image.serial);
 	TouchImage(image);
 	image.usage.render_target = true;
 	RefreshImage(id);
+	NoteCensusWrite(id);
 	CommitGpuWrite(image);
 	TrackImageDownload(id, image);
 	return image.FindView(desc.view_info);
@@ -1619,7 +1643,7 @@ void TextureCache::MarkGpuWritten(ImageId id) {
 	if (!image.registered || image.depth_id) {
 		EXIT("TextureCache: cannot mark an unavailable image GPU-written\n");
 	}
-	m_census.NoteWritten(id.index, image.serial, "resolve");
+	NoteCensusWrite(id, "resolve");
 	TrackImage(id);
 	CommitGpuWrite(image);
 	if (image.info.HasSeparateStencil()) {
@@ -1727,7 +1751,6 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 	                               range.levelCount == image.info.resources.levels &&
 	                               range.baseArrayLayer == 0 && range.layerCount == layers;
 	const bool full_image = range.aspectMask == aspects && full_subresources;
-	m_census.NoteWritten(id.index, image.serial, "clear");
 	TrackImage(id);
 	if (!full_image && (image.IsBufferModified() || image.IsCpuDirty())) {
 		InitializeImage(id);
@@ -1735,6 +1758,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 			EXIT("TextureCache: image clear retained guest ownership\n");
 		}
 	}
+	NoteCensusWrite(id, "clear");
 	if (image.info.HasSeparateStencil() && (range.aspectMask & vk::ImageAspectFlagBits::eStencil)) {
 		const auto stencil_id = AssociateStencil(id, image.info.stencil);
 		if (!full_subresources) {
@@ -2199,8 +2223,8 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
-	if (auto written = m_census.EndFrame(tick); FrameCensus::IsCaptureFrame(tick)) {
-		CaptureFrameCensus(tick, std::move(written));
+	if (auto use = m_census.EndFrame(tick); FrameCensus::IsCaptureFrame(tick)) {
+		CaptureFrameCensus(tick, std::move(use));
 	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
@@ -2286,8 +2310,13 @@ bool TextureCache::DownloadQueuedImages() {
 	return downloaded;
 }
 
-void TextureCache::CaptureFrameCensus(uint64_t                               frame,
-                                      std::vector<FrameCensus::WrittenImage> written) {
+void TextureCache::NoteCensusWrite(ImageId id, const char* operation) {
+	if (m_census.Recording()) {
+		m_census.NoteWritten(CensusImage(id, m_slot_images[id]), operation);
+	}
+}
+
+void TextureCache::CaptureFrameCensus(uint64_t frame, FrameCensus::FrameUse use) {
 	const auto begin = std::chrono::steady_clock::now();
 	if (!m_scheduler.Active() || !m_census_analyst.Claim()) {
 		Log::WriteToConsoleAndLog(
@@ -2295,34 +2324,25 @@ void TextureCache::CaptureFrameCensus(uint64_t                               fra
 		                m_scheduler.Active() ? "the one before is still analysed" : "no commands"));
 		return;
 	}
-	std::vector<FrameCensus::Shot> images;
-	uint32_t                       other = 0;
-	for (uint32_t order = 0; order < written.size(); order++) {
-		const ImageId id {written[order].index};
-		const auto*   image = m_slot_images.try_get(id);
-		if (image == nullptr || !image->registered || image->serial != written[order].serial) {
+	for (auto& used: use.images) {
+		const auto* image = m_slot_images.try_get(ImageId {used.index});
+		if (image == nullptr || !image->registered || image->serial != used.serial ||
+		    image->backing.image == nullptr) {
+			used.unread = "freed";
 			continue;
 		}
-		const auto&    backing = image->backing;
-		const uint64_t texel   = vk::blockSize(backing.format);
-		if (image->depth_id || image->info.IsDepth() || image->info.IsBlock() ||
-		    backing.image == nullptr || backing.samples != 1 ||
-		    backing.image_type != vk::ImageType::e2D || texel == 0 ||
-		    backing.extent.width < FrameCensus::MinImageSide ||
-		    backing.extent.height < FrameCensus::MinImageSide) {
-			other++;
-			continue;
+		if (image->depth_id || image->info.IsDepth()) {
+			used.unread = "depth";
+		} else if (image->info.IsBlock()) {
+			used.unread = "block";
+		} else if (image->backing.samples != 1) {
+			used.unread = "samples";
 		}
-		images.push_back({.address = image->info.data.address,
-		                  .format  = backing.format,
-		                  .width   = backing.extent.width,
-		                  .height  = backing.extent.height,
-		                  .order   = order,
-		                  .size = uint64_t {backing.extent.width} * backing.extent.height * texel,
-		                  .written = std::move(written[order])});
+		used.pending = image->IsBufferModified()       ? "buffer"
+		               : image->IsDefinitelyCpuDirty() ? "memory"
+		                                               : "none";
 	}
-	auto capture  = m_census.Plan(frame, std::move(images), FrameCensus::MaxCaptureBytes);
-	capture.other = other;
+	auto capture = m_census.Plan(frame, std::move(use), FrameCensus::MaxCaptureBytes);
 	if (capture.shots.empty()) {
 		m_census_analyst.Submit(std::move(capture));
 		return;
@@ -2335,10 +2355,10 @@ void TextureCache::CaptureFrameCensus(uint64_t                               fra
 	for (const auto& shot: capture.shots) {
 		vk::BufferImageCopy copy {};
 		copy.bufferOffset     = shot.offset;
-		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
-		copy.imageExtent      = {shot.width, shot.height, 1};
-		m_slot_images[ImageId {shot.written.index}].Download({&copy, 1}, m_census_buffer->Handle(),
-		                                                     shot.offset, shot.size);
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, shot.level, 0, 1};
+		copy.imageExtent      = shot.extent;
+		m_slot_images[ImageId {capture.use.images[shot.image].index}].Download(
+		    {&copy, 1}, m_census_buffer->Handle(), shot.offset, shot.size);
 	}
 	vk::BufferMemoryBarrier barrier {};
 	barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;

@@ -270,7 +270,8 @@ private:
 
 	[[nodiscard]] bool DownloadImageMemory(ImageId id);
 	[[nodiscard]] bool DownloadQueuedImages();
-	void CaptureFrameCensus(uint64_t frame, std::vector<FrameCensus::WrittenImage> written);
+	void               NoteCensusWrite(ImageId id, const char* operation = nullptr);
+	void               CaptureFrameCensus(uint64_t frame, FrameCensus::FrameUse use);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
