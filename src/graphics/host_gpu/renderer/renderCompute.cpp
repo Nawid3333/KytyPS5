@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/deviceLossDiag.h"
+#include "graphics/host_gpu/renderer/cache/frameCensus.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -381,6 +382,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	const FrameCensus::WriterScope census_writer("CS", input_info.stage.module->info.shader_hash);
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -558,6 +560,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	const FrameCensus::WriterScope census_writer("CS", input_info.stage.module->info.shader_hash);
 	NoteHtileUse(input_info, m_context.GetTextureCache());
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);

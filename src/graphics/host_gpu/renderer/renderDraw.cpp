@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/cache/frameCensus.h"
 #include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 
@@ -1124,6 +1125,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		PrepareBindings(state.ps_input_info.stage, bindings.pixel);
 		descriptor_stages[stage_count++] = &bindings.pixel;
 	}
+	const FrameCensus::WriterScope census_writer(
+	    state.ps_active ? "PS" : "VS",
+	    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
+	                    : state.vertex_info[0].stage.module->info.shader_hash);
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, m_targets);
 	PreparedVertexBuffers vertex_bindings;
