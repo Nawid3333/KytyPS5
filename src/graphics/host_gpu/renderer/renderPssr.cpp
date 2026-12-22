@@ -6,6 +6,7 @@
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/deviceLossDiag.h"
+#include "graphics/host_gpu/renderer/cache/frameCensus.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -93,7 +94,8 @@ bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& req
 
 void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request) {
 	m_context.GetCommandScheduler().PopPendingOperations();
-	Common::LockGuard lock(m_context.GetMutex());
+	Common::LockGuard              lock(m_context.GetMutex());
+	const FrameCensus::WriterScope census_writer("PSSR", 0);
 	ShaderTextureResource input_descriptor {}, output_descriptor {};
 	std::copy_n(request.input, 8, input_descriptor.fields);
 	std::copy_n(request.output, 8, output_descriptor.fields);

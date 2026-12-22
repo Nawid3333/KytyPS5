@@ -18,7 +18,11 @@
 
 // [LAB] Leaves out one shader after another, so a tester sees which one draws an artifact.
 // F5 starts, pauses and continues; F3 and F4 step back and forward; Shift+F5 ends. The window
-// title names the shader left out. Compute shaders come first, then pixel shaders.
+// title names the shader left out. Pixel shaders come first: leaving one out only takes its
+// colour away, while a compute shader left out can leave data that a later shader loops on until
+// the device is lost. Every shader left out is listed in _Shaders/found/tried.txt; the next F5
+// skips them, so after a crash the search goes on past the shader that caused it. Shift+F5 ends
+// the search and clears the list.
 namespace Common {
 
 class ShaderFinder {
@@ -89,7 +93,9 @@ public:
 	void End() {
 		std::lock_guard lock(m_mutex);
 		m_active = false;
-		Log::WriteToConsoleAndLog("[FIND] ended\n");
+		std::error_code error;
+		std::filesystem::remove(TriedPath(), error);
+		Log::WriteToConsoleAndLog("[FIND] ended, tried list cleared\n");
 	}
 
 	// Called once per frame; the text for the window title.
@@ -164,12 +170,38 @@ private:
 			}
 		}
 		std::ranges::sort(recent, [](const auto& lhs, const auto& rhs) {
-			return std::pair {lhs.second.pixel, lhs.first} < std::pair {rhs.second.pixel, rhs.first};
+			return std::pair {!lhs.second.pixel, lhs.first} <
+			       std::pair {!rhs.second.pixel, rhs.first};
 		});
+		std::vector<std::string> tried;
+		std::ifstream            file(TriedPath());
+		for (std::string line; std::getline(file, line);) {
+			tried.push_back(line);
+		}
 		m_list.clear();
 		for (const auto& [order, key]: recent) {
-			m_list.push_back(key);
+			if (std::ranges::find(tried, NameOf(key)) == tried.end()) {
+				m_list.push_back(key);
+			}
 		}
+		if (!tried.empty()) {
+			Log::WriteToConsoleAndLog(
+			    fmt::format("[FIND] {} shaders tried before are skipped\n", tried.size()));
+		}
+	}
+
+	static std::filesystem::path TriedPath() {
+		return std::filesystem::path("_Shaders") / "found" / "tried.txt";
+	}
+
+	static std::string NameOf(const Key& key) {
+		return fmt::format("{}_{:016x}", key.pixel ? "PS" : "CS", key.hash);
+	}
+
+	void NoteTried() {
+		std::error_code error;
+		std::filesystem::create_directories(TriedPath().parent_path(), error);
+		std::ofstream(TriedPath(), std::ios::app) << Name() << '\n';
 	}
 
 	void Move(bool forward) {
@@ -180,14 +212,15 @@ private:
 
 	void Announce() {
 		m_next = Clock::now() + StepTime;
+		if (m_active) {
+			NoteTried();
+		}
 		Log::WriteToConsoleAndLog(
 		    m_active ? fmt::format("[FIND] {} of {}: {} left out\n", m_index + 1u, m_list.size(), Name())
 		             : std::string("[FIND] no shader was used in the last two seconds\n"));
 	}
 
-	[[nodiscard]] std::string Name() const {
-		return fmt::format("{}_{:016x}", m_list[m_index].pixel ? "PS" : "CS", m_list[m_index].hash);
-	}
+	[[nodiscard]] std::string Name() const { return NameOf(m_list[m_index]); }
 
 	std::mutex                                 m_mutex;
 	std::unordered_map<Key, Seen, KeyHash>     m_seen;

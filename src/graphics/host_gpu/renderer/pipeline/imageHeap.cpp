@@ -506,6 +506,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 void ImageHeap::Rebind(RenderExecutor& executor) {
 	KYTY_PROFILER_FUNCTION();
 	auto& textures = m_context.GetTextureCache();
+	textures.m_census.NoteHeapRead();
 	// A changed image refreshes; one that changed identity needs new elements.
 	TakeChanges();
 	std::erase_if(m_changes, [&](const Image::HeapChange& change) {
