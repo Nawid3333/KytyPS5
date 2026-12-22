@@ -80,9 +80,10 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 		}
 	}
 
+	bool cleared       = false;
+	bool only_metadata = true;
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		const auto& resource = program.info.buffers[i];
-		if (resource.written) {
+		if (program.info.buffers[i].written) {
 			const auto descriptor =
 			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
 			ImageInfo  image {};
@@ -90,12 +91,16 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 			if (meta_size != 0 && descriptor.GetSize() > meta_size) {
 				OwnershipCensus::Record(OwnershipCensus::Case::H, image, program.shader_hash);
 			}
-			if (cache.ClearMeta(descriptor.Base48())) {
-				return true;
+			cleared |= cache.ClearMeta(descriptor.Base48());
+			if (!cache.IsMetaLayerWrite(descriptor.Base48(), descriptor.GetSize())) {
+				only_metadata = false;
+				OwnershipCensus::RecordKeptWrite(program.shader_hash,
+				                                 {descriptor.Base48(), descriptor.GetSize()},
+				                                 cache.FindHtile(descriptor.Base48()));
 			}
 		}
 	}
-	return false;
+	return cleared && only_metadata;
 }
 
 bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,

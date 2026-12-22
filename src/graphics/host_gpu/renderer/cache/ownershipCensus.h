@@ -11,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <fmt/format.h>
+#include <mutex>
+#include <string>
 #include <utility>
 
 namespace Libs::Graphics::OwnershipCensus {
@@ -54,6 +56,9 @@ struct Example {
 namespace Detail {
 inline std::array<std::atomic<uint64_t>, kCases>             g_counts {};
 inline std::array<std::array<Example, kMaxExamples>, kCases> g_examples {};
+inline std::atomic<uint64_t>                                 g_kept_writes {0};
+inline std::mutex                                            g_kept_mutex;
+inline std::string                                           g_kept_first;
 } // namespace Detail
 
 [[nodiscard]] inline uint64_t Count(Case c) noexcept {
@@ -90,7 +95,32 @@ inline void Record(Case c, const ImageInfo& info, uint64_t shader_hash = 0) noex
 	example.state.store(1, std::memory_order_release);
 }
 
+inline void ReportKeptWrites() {
+	const std::scoped_lock lock {Detail::g_kept_mutex};
+	if (!Detail::g_kept_first.empty()) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("{} count={}\n", Detail::g_kept_first,
+		                Detail::g_kept_writes.load(std::memory_order_relaxed)));
+	}
+}
+
+// Dispatches that write a buffer at the start of an HTile but not whole layers of it: dropped as clears until r14.
+// The first one is named at once and again with every report, because long logs lose their beginning.
+inline void RecordKeptWrite(uint64_t shader_hash, GuestRange buffer, GuestRange htile) {
+	if (Detail::g_kept_writes.fetch_add(1, std::memory_order_relaxed) != 0) {
+		return;
+	}
+	{
+		const std::scoped_lock lock {Detail::g_kept_mutex};
+		Detail::g_kept_first = fmt::format(
+		    "[HTILE] kept write shader=CS_{:016x} buffer=0x{:x} bytes=0x{:x} htile=0x{:x} bytes=0x{:x}",
+		    shader_hash, buffer.address, buffer.size, htile.address, htile.size);
+	}
+	ReportKeptWrites();
+}
+
 inline void Report() {
+	ReportKeptWrites();
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[OWNER] A={} B2={} B3={} D={} E={} EUpload={} H={} BcWrite={} "
 	    "BcCopy={} ERead={} EStorage={} ETarget={} ECp={} EGame={} BcInside={} BcInsideGpu={} BcAround={} "
