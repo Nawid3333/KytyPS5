@@ -680,8 +680,19 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
 	const auto alignment = desc.info.DataAlignment();
-	EXIT_NOT_IMPLEMENTED(desc.info.data.size == 0 || alignment == 0 ||
-	                     (address & (static_cast<uint64_t>(alignment) - 1u)) != 0);
+	if (desc.info.data.size == 0 || alignment == 0 ||
+	    (address & (static_cast<uint64_t>(alignment) - 1u)) != 0) {
+		static std::atomic<uint32_t> lab_unaligned {0};
+		if (lab_unaligned.fetch_add(1) < 64u) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[TABLE] texture skipped, size or alignment: address=0x{:x} size=0x{:x} alignment=0x{:x} "
+			    "tiled={} {}x{}x{} levels={} layers={} format={} tile={} heap={}\n",
+			    address, desc.info.data.size, alignment, desc.info.IsTiled(), width, height, depth,
+			    levels, image_layers, static_cast<uint32_t>(format), static_cast<uint32_t>(tile),
+			    resource.heap));
+		}
+		return {.layout = vk::ImageLayout::eGeneral};
+	}
 	if (storage) {
 		ValidateStorageTexture(resource, descriptor, desc.info.data.size);
 	}
