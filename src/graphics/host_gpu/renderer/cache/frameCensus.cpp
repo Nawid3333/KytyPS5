@@ -1,16 +1,19 @@
 #include "graphics/host_gpu/renderer/cache/frameCensus.h"
 
+#include "common/alignment.h"
+#include "common/assert.h"
 #include "common/logging/log.h"
+#include "kytyGitVersion.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
-#include <filesystem>
+#include <ctime>
+#include <fmt/chrono.h>
 #include <fmt/format.h>
-#include <fstream>
 #include <limits>
-#include <mutex>
-#include <unordered_map>
+#include <numeric>
 #include <vulkan/vulkan_format_traits.hpp>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -26,11 +29,6 @@ namespace {
 thread_local const char* g_stage = nullptr;
 thread_local uint64_t    g_hash  = 0;
 
-std::mutex                             g_mutex;
-std::vector<uint32_t>                  g_written;
-std::unordered_map<uint32_t, std::string> g_writers;
-uint32_t                               g_captures = 0;
-
 [[nodiscard]] float HalfToFloat(uint16_t h) {
 	const uint32_t sign = (h >> 15u) & 1u;
 	const uint32_t exp  = (h >> 10u) & 0x1fu;
@@ -39,7 +37,8 @@ uint32_t                               g_captures = 0;
 	if (exp == 0) {
 		v = std::ldexp(static_cast<float>(mant), -24);
 	} else if (exp == 31) {
-		v = mant != 0 ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+		v = mant != 0 ? std::numeric_limits<float>::quiet_NaN()
+		              : std::numeric_limits<float>::infinity();
 	} else {
 		v = std::ldexp(static_cast<float>(mant | 0x400u), static_cast<int>(exp) - 25);
 	}
@@ -53,7 +52,8 @@ uint32_t                               g_captures = 0;
 		return std::ldexp(static_cast<float>(mant), -14 - static_cast<int>(mantissa_bits));
 	}
 	if (exp == 31) {
-		return mant != 0 ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+		return mant != 0 ? std::numeric_limits<float>::quiet_NaN()
+		                 : std::numeric_limits<float>::infinity();
 	}
 	return std::ldexp(static_cast<float>(mant | (1u << mantissa_bits)),
 	                  static_cast<int>(exp) - 15 - static_cast<int>(mantissa_bits));
@@ -77,19 +77,21 @@ void WritePng(const std::filesystem::path& path, const Picture& picture) {
 	std::vector<uint8_t> bytes;
 	stbi_write_png_to_func(
 	    [](void* context, void* data, int size) {
-		    auto* out = static_cast<std::vector<uint8_t>*>(context);
+		    auto*       out   = static_cast<std::vector<uint8_t>*>(context);
 		    const auto* begin = static_cast<const uint8_t*>(data);
 		    out->insert(out->end(), begin, begin + size);
 	    },
-	    &bytes, static_cast<int>(picture.width), static_cast<int>(picture.height), 3, picture.rgb.data(),
-	    static_cast<int>(picture.width * 3u));
-	std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()),
-	                                            static_cast<std::streamsize>(bytes.size()));
+	    &bytes, static_cast<int>(picture.width), static_cast<int>(picture.height), 3,
+	    picture.rgb.data(), static_cast<int>(picture.width * 3u));
+	std::ofstream(path, std::ios::binary)
+	    .write(reinterpret_cast<const char*>(bytes.data()),
+	           static_cast<std::streamsize>(bytes.size()));
 }
 
 } // namespace
 
-bool DecodeTexel(vk::Format format, const uint8_t* texel, std::array<double, 4>& out, uint32_t& channels) {
+bool DecodeTexel(vk::Format format, const uint8_t* texel, std::array<double, 4>& out,
+                 uint32_t& channels) {
 	const auto u8  = [&](int i) { return texel[i] / 255.0; };
 	const auto u16 = [&](int i) {
 		uint16_t v;
@@ -102,49 +104,75 @@ bool DecodeTexel(vk::Format format, const uint8_t* texel, std::array<double, 4>&
 		return v;
 	};
 	switch (format) {
-		case vk::Format::eR8Unorm: channels = 1; out[0] = u8(0); return true;
-		case vk::Format::eR8Uint: channels = 1; out[0] = texel[0]; return true;
-		case vk::Format::eR8G8Unorm: channels = 2; out = {u8(0), u8(1)}; return true;
+		case vk::Format::eR8Unorm:
+			channels = 1;
+			out[0]   = u8(0);
+			return true;
+		case vk::Format::eR8Uint:
+			channels = 1;
+			out[0]   = texel[0];
+			return true;
+		case vk::Format::eR8G8Unorm:
+			channels = 2;
+			out      = {u8(0), u8(1)};
+			return true;
 		case vk::Format::eR8G8B8A8Unorm:
 		case vk::Format::eR8G8B8A8Srgb:
 		case vk::Format::eB8G8R8A8Unorm:
-		case vk::Format::eB8G8R8A8Srgb: channels = 4; out = {u8(0), u8(1), u8(2), u8(3)}; return true;
+		case vk::Format::eB8G8R8A8Srgb:
+			channels = 4;
+			out      = {u8(0), u8(1), u8(2), u8(3)};
+			return true;
 		case vk::Format::eR8G8B8A8Snorm:
 			channels = 4;
-			for (int i = 0; i < 4; i++) out[i] = static_cast<int8_t>(texel[i]) / 127.0;
+			for (int i = 0; i < 4; i++)
+				out[i] = static_cast<int8_t>(texel[i]) / 127.0;
 			return true;
 		case vk::Format::eA2B10G10R10UnormPack32:
 		case vk::Format::eA2R10G10B10UnormPack32: {
 			const auto v = u32(0);
 			channels     = 4;
-			out = {(v & 0x3ffu) / 1023.0, ((v >> 10u) & 0x3ffu) / 1023.0, ((v >> 20u) & 0x3ffu) / 1023.0,
-			       (v >> 30u) / 3.0};
+			out          = {(v & 0x3ffu) / 1023.0, ((v >> 10u) & 0x3ffu) / 1023.0,
+			                ((v >> 20u) & 0x3ffu) / 1023.0, (v >> 30u) / 3.0};
 			return true;
 		}
 		case vk::Format::eB10G11R11UfloatPack32: {
 			const auto v = u32(0);
 			channels     = 3;
-			out = {SmallFloat(v & 0x7ffu, 6), SmallFloat((v >> 11u) & 0x7ffu, 6), SmallFloat(v >> 22u, 5)};
+			out          = {SmallFloat(v & 0x7ffu, 6), SmallFloat((v >> 11u) & 0x7ffu, 6),
+			                SmallFloat(v >> 22u, 5)};
 			return true;
 		}
-		case vk::Format::eR16Sfloat: channels = 1; out[0] = HalfToFloat(u16(0)); return true;
+		case vk::Format::eR16Sfloat:
+			channels = 1;
+			out[0]   = HalfToFloat(u16(0));
+			return true;
 		case vk::Format::eR16G16Sfloat:
 			channels = 2;
 			out      = {HalfToFloat(u16(0)), HalfToFloat(u16(1))};
 			return true;
 		case vk::Format::eR16G16B16A16Sfloat:
 			channels = 4;
-			for (int i = 0; i < 4; i++) out[i] = HalfToFloat(u16(i));
+			for (int i = 0; i < 4; i++)
+				out[i] = HalfToFloat(u16(i));
 			return true;
-		case vk::Format::eR16Unorm: channels = 1; out[0] = u16(0) / 65535.0; return true;
-		case vk::Format::eR16Snorm: channels = 1; out[0] = static_cast<int16_t>(u16(0)) / 32767.0; return true;
+		case vk::Format::eR16Unorm:
+			channels = 1;
+			out[0]   = u16(0) / 65535.0;
+			return true;
+		case vk::Format::eR16Snorm:
+			channels = 1;
+			out[0]   = static_cast<int16_t>(u16(0)) / 32767.0;
+			return true;
 		case vk::Format::eR16G16B16A16Unorm:
 			channels = 4;
-			for (int i = 0; i < 4; i++) out[i] = u16(i) / 65535.0;
+			for (int i = 0; i < 4; i++)
+				out[i] = u16(i) / 65535.0;
 			return true;
 		case vk::Format::eR16G16B16A16Snorm:
 			channels = 4;
-			for (int i = 0; i < 4; i++) out[i] = static_cast<int16_t>(u16(i)) / 32767.0;
+			for (int i = 0; i < 4; i++)
+				out[i] = static_cast<int16_t>(u16(i)) / 32767.0;
 			return true;
 		case vk::Format::eR32Sfloat:
 		case vk::Format::eR32G32Sfloat:
@@ -160,9 +188,13 @@ bool DecodeTexel(vk::Format format, const uint8_t* texel, std::array<double, 4>&
 		case vk::Format::eR32G32Uint:
 		case vk::Format::eR32G32B32A32Uint:
 			channels = static_cast<uint32_t>(vk::blockSize(format) / 4);
-			for (uint32_t i = 0; i < channels; i++) out[i] = u32(static_cast<int>(i));
+			for (uint32_t i = 0; i < channels; i++)
+				out[i] = u32(static_cast<int>(i));
 			return true;
-		case vk::Format::eR32Sint: channels = 1; out[0] = static_cast<int32_t>(u32(0)); return true;
+		case vk::Format::eR32Sint:
+			channels = 1;
+			out[0]   = static_cast<int32_t>(u32(0));
+			return true;
 		default: return false;
 	}
 }
@@ -177,23 +209,23 @@ Stats Analyze(vk::Format format, uint32_t width, uint32_t height, std::span<cons
 	std::array<double, 4> sum {};
 	stats.low.fill(std::numeric_limits<double>::max());
 	stats.high.fill(std::numeric_limits<double>::lowest());
-	const uint32_t      tiles_x = (width + TileSize - 1) / TileSize;
-	const uint32_t      tiles_y = (height + TileSize - 1) / TileSize;
-	std::vector<double> tile_sum(size_t {tiles_x} * tiles_y, 0.0);
+	const uint32_t        tiles_x = (width + TileSize - 1) / TileSize;
+	const uint32_t        tiles_y = (height + TileSize - 1) / TileSize;
+	std::vector<double>   tile_sum(size_t {tiles_x} * tiles_y, 0.0);
 	std::vector<uint8_t>  tile_nonzero(tile_sum.size(), 0);
 	std::vector<uint32_t> tile_samples(tile_sum.size(), 0);
 	double                bright_sum = 0.0;
 	const uint64_t        pixels     = uint64_t {width} * height;
-	const uint32_t        stride     = pixels > SampleAllLimit * 4u ? 4u : pixels > SampleAllLimit ? 2u : 1u;
+	const uint32_t stride = pixels > SampleAllLimit * 4u ? 4u : pixels > SampleAllLimit ? 2u : 1u;
 	for (uint32_t y = 0; y < height; y += stride) {
 		for (uint32_t x = 0; x < width; x += stride) {
 			std::array<double, 4> value {};
-			const auto* texel = data.data() + (uint64_t {y} * width + x) * texel_size;
+			const auto*           texel = data.data() + (uint64_t {y} * width + x) * texel_size;
 			if (!DecodeTexel(format, texel, value, stats.channels)) {
 				return Stats {};
 			}
 			stats.texels++;
-			bool finite = true;
+			bool finite  = true;
 			bool nonzero = false;
 			for (uint32_t c = 0; c < stats.channels; c++) {
 				if (std::isnan(value[c])) {
@@ -241,7 +273,8 @@ Stats Analyze(vk::Format format, uint32_t width, uint32_t height, std::span<cons
 	return stats;
 }
 
-Picture MakePicture(vk::Format format, uint32_t width, uint32_t height, std::span<const uint8_t> data) {
+Picture MakePicture(vk::Format format, uint32_t width, uint32_t height,
+                    std::span<const uint8_t> data) {
 	Picture    picture {};
 	const auto texel_size = vk::blockSize(format);
 	if (texel_size == 0 || width == 0 || height == 0 ||
@@ -258,7 +291,7 @@ Picture MakePicture(vk::Format format, uint32_t width, uint32_t height, std::spa
 			const uint32_t        y = py * step;
 			std::array<double, 4> value {};
 			uint32_t              channels = 0;
-			const auto* texel = data.data() + (uint64_t {y} * width + x) * texel_size;
+			const auto*           texel    = data.data() + (uint64_t {y} * width + x) * texel_size;
 			if (!DecodeTexel(format, texel, value, channels)) {
 				return Picture {};
 			}
@@ -283,13 +316,24 @@ Picture MakePicture(vk::Format format, uint32_t width, uint32_t height, std::spa
 	return picture;
 }
 
-bool Due(uint64_t frame) {
-	std::scoped_lock lock {g_mutex};
-	if (frame < FirstFrame || (frame - FirstFrame) % FrameInterval != 0 || g_captures >= MaxCaptures) {
-		return false;
+std::string WriterName(const Writer& writer) {
+	return writer.hash == 0 ? std::string(writer.name)
+	                        : fmt::format("{}_{:016x}", writer.name, writer.hash);
+}
+
+std::string WriterList(std::span<const Writer> writers) {
+	const size_t left_out =
+	    writers.size() > MaxListedWriters ? writers.size() - MaxListedWriters : 0;
+	std::string list;
+	for (size_t i = 0; i < writers.size(); i++) {
+		if (left_out != 0 && i == MaxListedWriters / 2) {
+			list += fmt::format(",+{}", left_out);
+			i += left_out;
+		}
+		list += fmt::format("{}{}:{}", list.empty() ? "" : ",", writers[i].step,
+		                    WriterName(writers[i]));
 	}
-	g_captures++;
-	return true;
+	return list;
 }
 
 WriterScope::WriterScope(const char* stage, uint64_t hash): m_stage(g_stage), m_hash(g_hash) {
@@ -302,52 +346,154 @@ WriterScope::~WriterScope() {
 	g_hash  = m_hash;
 }
 
-void NoteWritten(uint32_t image_index) {
-	const auto       writer = g_stage == nullptr ? std::string("none") : fmt::format("{}_{:016x}", g_stage, g_hash);
-	std::scoped_lock lock {g_mutex};
-	if (std::find(g_written.begin(), g_written.end(), image_index) == g_written.end()) {
-		g_written.push_back(image_index);
-	}
-	g_writers[image_index] = writer;
-}
-
-std::string WriterOf(uint32_t image_index) {
-	std::scoped_lock lock {g_mutex};
-	const auto       found = g_writers.find(image_index);
-	return found == g_writers.end() ? std::string("none") : found->second;
-}
-
-std::vector<uint32_t> TakeWritten() {
-	std::scoped_lock lock {g_mutex};
-	return std::exchange(g_written, {});
-}
-
-void LogImage(uint64_t frame, uint32_t capture, uint64_t address, vk::Format format, uint32_t width,
-              uint32_t height, const std::string& writer, std::span<const uint8_t> data) {
-	const auto  stats = Analyze(format, width, height, data);
-	std::string channels;
-	for (uint32_t c = 0; c < stats.channels && stats.decoded; c++) {
-		channels += fmt::format(" c{}={:.4g}/{:.4g}/{:.4g}", c, stats.low[c], stats.mean[c], stats.high[c]);
-	}
-	const auto name = fmt::format("f{}_{:02}_{}_{:010x}.png", frame, capture, writer, address);
-	Log::WriteToConsoleAndLog(fmt::format(
-	    "[FRAME] frame={} image=0x{:010x} {}x{} {} writer={} nan={} inf={} dark_tiles={}/{} zero_tiles={}{} picture={}\n",
-	    frame, address, width, height, vk::to_string(format), writer, stats.nan, stats.inf, stats.dark_tiles,
-	    stats.tiles, stats.zero_tiles, stats.decoded ? channels : std::string(" (format not decoded)"),
-	    stats.decoded ? name : std::string("none")));
-	if (!stats.decoded) {
+void Recorder::NoteWritten(uint32_t index, uint64_t serial, const char* operation) {
+	if (!m_recording) {
 		return;
 	}
-	const auto picture = MakePicture(format, width, height, data);
-	if (picture.rgb.empty()) {
+	Writer writer {.step = m_steps++};
+	if (operation != nullptr) {
+		writer.name = operation;
+	} else if (g_stage != nullptr) {
+		writer.name = g_stage;
+		writer.hash = g_hash;
+	}
+	const auto [position, added] = m_positions.try_emplace(serial, m_written.size());
+	if (added) {
+		m_written.push_back({.index = index, .serial = serial});
+	}
+	auto& image = m_written[position->second];
+	if (!std::any_of(image.writers.rbegin(), image.writers.rend(),
+	                 [&writer](const Writer& known) { return known.Same(writer); })) {
+		image.writers.push_back(writer);
+	}
+	image.last = writer;
+}
+
+void Recorder::NoteCopied(uint32_t index, uint64_t serial, uint64_t source_serial) {
+	NoteWritten(index, serial, "copy");
+	const auto source = m_positions.find(source_serial);
+	if (!m_recording || source == m_positions.end()) {
 		return;
 	}
+	auto& writers = m_written[m_positions.at(serial)].writers;
+	for (const auto& earlier: m_written[source->second].writers) {
+		if (std::none_of(writers.begin(), writers.end(),
+		                 [&earlier](const Writer& known) { return known.Same(earlier); })) {
+			writers.push_back(earlier);
+		}
+	}
+	std::sort(writers.begin(), writers.end(),
+	          [](const Writer& a, const Writer& b) { return a.step < b.step; });
+}
+
+std::vector<WrittenImage> Recorder::EndFrame(uint64_t frame) {
+	m_recording = IsCaptureFrame(frame + 1);
+	m_steps     = 0;
+	m_positions.clear();
+	return std::exchange(m_written, {});
+}
+
+Capture Recorder::Plan(uint64_t frame, std::vector<Shot> images, uint64_t max_bytes) {
+	Capture    capture {.frame = frame};
+	const auto times_read = [this](const Shot& shot) -> uint32_t& {
+		return m_read_back[{shot.address, shot.format, shot.width, shot.height}];
+	};
+	std::stable_sort(images.begin(), images.end(), [&times_read](const Shot& a, const Shot& b) {
+		return times_read(a) < times_read(b);
+	});
+	for (auto& shot: images) {
+		const auto alignment = std::lcm(uint64_t {16}, uint64_t {vk::blockSize(shot.format)});
+		const auto offset    = Common::AlignUp(capture.bytes, alignment);
+		if (offset + shot.size > max_bytes) {
+			capture.left.push_back(std::move(shot));
+			continue;
+		}
+		times_read(shot)++;
+		shot.offset   = offset;
+		capture.bytes = offset + shot.size;
+		capture.shots.push_back(std::move(shot));
+	}
+	for (auto* shots: {&capture.shots, &capture.left}) {
+		std::sort(shots->begin(), shots->end(),
+		          [](const Shot& a, const Shot& b) { return a.order < b.order; });
+	}
+	return capture;
+}
+
+void Analyst::Submit(Capture&& capture) {
+	m_thread = std::jthread([this, capture = std::move(capture)] {
+		Run(capture);
+		m_busy = false;
+	});
+}
+
+void Analyst::Finish() {
+	if (m_thread.joinable()) {
+		m_thread.join();
+	}
+}
+
+void Analyst::OpenFolder() {
+	const auto      now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+	const auto      utc = fmt::gmtime(now);
 	std::error_code error;
-	const auto      folder = std::filesystem::path("_Shaders") / "census";
-	std::filesystem::create_directories(folder, error);
-	if (!error) {
-		WritePng(folder / name, picture);
+	m_folder = m_root / fmt::format("run_{:%Y%m%d_%H%M%S}", utc);
+	std::filesystem::create_directories(m_folder, error);
+	m_lines.open(m_folder / "census.txt", std::ios::binary | std::ios::app);
+	Line(fmt::format("[FRAME] {} | {} | {:%Y-%m-%d %H:%M:%S} UTC\n", KYTY_BUILD_LABEL,
+	                 Common::DbgReportGame(), utc));
+}
+
+void Analyst::Line(const std::string& line) {
+	Log::WriteToConsoleAndLog(line);
+	m_lines << line << std::flush;
+}
+
+void Analyst::Run(const Capture& capture) {
+	const auto begin = std::chrono::steady_clock::now();
+	if (m_folder.empty()) {
+		OpenFolder();
 	}
+	const auto describe = [&capture](const Shot& shot) {
+		return fmt::format("frame={} image=0x{:010x} {}x{} {} writer={}", capture.frame,
+		                   shot.address, shot.width, shot.height, vk::to_string(shot.format),
+		                   WriterName(shot.written.last));
+	};
+	const auto trail = [](const Shot& shot) {
+		return fmt::format("order={} last_step={} writers={}", shot.order, shot.written.last.step,
+		                   WriterList(shot.written.writers));
+	};
+	Line(fmt::format("[FRAME] capture frame={} images={} left={} other={} bytes={} record_us={}\n",
+	                 capture.frame, capture.shots.size(), capture.left.size(), capture.other,
+	                 capture.bytes, capture.record_us));
+	for (const auto& shot: capture.left) {
+		Line(fmt::format("[FRAME] left {} {}\n", describe(shot), trail(shot)));
+	}
+	for (const auto& shot: capture.shots) {
+		const auto  data  = capture.data.subspan(shot.offset, shot.size);
+		const auto  stats = Analyze(shot.format, shot.width, shot.height, data);
+		std::string values;
+		std::string name = "none";
+		if (stats.decoded) {
+			name = fmt::format("f{}_{:02}_{}_{:010x}.png", capture.frame, shot.order,
+			                   WriterName(shot.written.last), shot.address);
+			for (uint32_t c = 0; c < stats.channels; c++) {
+				values += fmt::format(" c{}={:.4g}/{:.4g}/{:.4g}", c, stats.low[c], stats.mean[c],
+				                      stats.high[c]);
+			}
+			WritePng(m_folder / name, MakePicture(shot.format, shot.width, shot.height, data));
+		} else {
+			values = " (format not decoded)";
+		}
+		Line(
+		    fmt::format("[FRAME] {} nan={} inf={} dark_tiles={}/{} zero_tiles={}{} picture={} {}\n",
+		                describe(shot), stats.nan, stats.inf, stats.dark_tiles, stats.tiles,
+		                stats.zero_tiles, values, name, trail(shot)));
+	}
+	Line(fmt::format("[FRAME] analysed frame={} in {} ms\n", capture.frame,
+	                 std::chrono::duration_cast<std::chrono::milliseconds>(
+	                     std::chrono::steady_clock::now() - begin)
+	                     .count()));
 }
 
 } // namespace Libs::Graphics::FrameCensus
