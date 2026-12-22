@@ -63,6 +63,11 @@ static void TestFormats() {
 	decodes(vk::Format::eR32G32B32Sfloat, {0, 0, 0x80, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0xc0}, {1, 0, -2});
 	decodes(vk::Format::eA2B10G10R10UnormPack32, {0xff, 0x03, 0, 0xc0}, {1, 0, 0, 1});
 	decodes(vk::Format::eB10G11R11UfloatPack32, {0xc0, 0x03, 0, 0x80}, {1, 0, 2});
+	decodes(vk::Format::eB8G8R8A8Unorm, {255, 0, 0, 255}, {0, 0, 1, 1});
+	decodes(vk::Format::eA2R10G10B10UnormPack32, {0xff, 0x03, 0, 0xc0}, {0, 0, 1, 1});
+	const std::vector<uint8_t> mask {1, 0, 0xab, 2, 3, 0, 4, 0, 0, 0, 0xff, 0xff};
+	Check(FrameCensus::RawTexels(vk::Format::eR16Uint, {3, 2, 1}, mask) == "0001 02ab 0003\n0004 0000 ffff\n", "raw texels are numbers in rows");
+	Check(FrameCensus::RawTexels(vk::Format::eR16G16Uint, {1, 2, 1}, mask) == "02ab0001\n00040003\n", "a raw texel is one number, its first channel last");
 }
 
 static void TestStatistics() {
@@ -112,7 +117,14 @@ static void TestBands() {
 		}
 	}
 	const auto found = FrameCensus::FindBands(banded, Width, Height);
-	Check(found.spread > 0.25 && found.spread < 0.4 && found.row >= 5 && found.row <= 7, "dark runs on rows of one phase are bands");
+	Check(found.spread > 0.25 && found.spread < 0.4 && found.row >= 5 && found.row <= 7 && found.period == 16, "dark runs on rows of one phase are bands");
+
+	auto narrow = Grid(Width, 40, 1.0);
+	for (uint32_t y = 2; y < 40; y += 8) {
+		darken(narrow, y, (y * 37) % 100, (y * 37) % 100 + 50);
+	}
+	const auto half = FrameCensus::FindBands(narrow, Width, 40);
+	Check(half.spread > 0.25 && half.row == 2 && half.period == 8, "a small volume shows them every 8 rows");
 
 	auto object = Grid(Width, Height, 1.0);
 	for (uint32_t y = 20; y < 40; y++) {
@@ -139,7 +151,7 @@ static void TestBands() {
 		std::fill_n(empty.begin() + y * Width + 60, 10, y % 2 == 0 ? 1.0 : 0.1);
 	}
 	Check(FrameCensus::FindBands(empty, Width, Height).spread == 0.0, "a small object in an empty image is not judged");
-	Check(FrameCensus::FindBands(banded, Width, 48).spread == 0.0, "fewer than four periods are not judged");
+	Check(FrameCensus::FindBands(banded, Width, 31).spread == 0.0, "fewer than four periods are not judged");
 
 	std::vector<float> texels(banded.begin(), banded.end());
 	std::vector<float> alpha;
@@ -397,7 +409,7 @@ static void TestAnalyst() {
 		std::vector<float> values(size_t {64} * 64 + 32 * 32, 2.0f);
 		values[64 * 64 + 5] = 0.0f; // a texel of the second level that does not follow from the first
 		std::vector<float> volume(size_t {20} * 16 * 3, 0.5f);
-		volume[20 * 16 * 2] = std::numeric_limits<float>::quiet_NaN();
+		std::fill_n(volume.begin(), 20 * 16, std::numeric_limits<float>::quiet_NaN());
 		std::fill_n(volume.begin() + 20 * 16, 20, 0.0f);
 
 		auto pyramid   = MakeImage(0, 4);
@@ -444,19 +456,24 @@ static void TestAnalyst() {
 		          Has(lines, "[FRAME] unread frame=600 image=0x0000004000 32x32 R32Sfloat level=1/2 layers=1 writer=CS_000000000000000b reason=bytes "),
 		      "what was not read back is named with the reason");
 		Check(Has(lines, "[FRAME] frame=600 image=0x0000004000 64x64 R32Sfloat level=0/2 layers=1 writer=CS_000000000000000b texels=4096 nan=0 inf=0 zero=0 "
-		                 "dark_tiles=0/64 zero_tiles=0 bands=0.00@0 banded=0/1 outside=none c0=2/2/2 "
+		                 "dark_tiles=0/64 zero_tiles=0 bands=0.00@0/16 banded=0/1 outside=none c0=2/2/2 "
 		                 "picture=f600_00_CS_000000000000000b_0000004000.png marks=none order=0 last_step=0 pending=none writers=0:CS_000000000000000b\n"),
 		      "an image line holds numbers, picture and writers");
 		Check(Has(lines, "image=0x0000004000 32x32 R32Sfloat level=1/2 layers=1 writer=CS_000000000000000b texels=1024 nan=0 inf=0 zero=1 ") &&
 		          Has(lines, " outside=1 c0=0/1.998/2 picture=f600_00_CS_000000000000000b_0000004000_m1.png "),
 		      "a mip has a line and a picture of its own");
-		Check(Has(lines, "image=0x0000005000 20x16x3 R32Sfloat level=0/1 layers=1 writer=CS_000000000000000c texels=960 nan=1 inf=0 zero=20 dark_tiles=21/960 zero_tiles=20 ") &&
-		          Has(lines, " banded=0/3 outside=none c0=0/0.4896/0.5 picture=f600_01_CS_000000000000000c_0000005000_slices.png "
+		Check(Has(lines, "image=0x0000005000 20x16x3 R32Sfloat level=0/1 layers=1 writer=CS_000000000000000c texels=960 nan=320 inf=0 zero=20 dark_tiles=20/960 zero_tiles=20 ") &&
+		          Has(lines, " banded=0/3 outside=none c0=0/0.4844/0.5 picture=f600_01_CS_000000000000000c_0000005000_slices.png "
 		                     "marks=f600_01_CS_000000000000000c_0000005000_slices_marks.png order=1 "),
 		      "a volume has one line for all slices");
-		Check(Has(lines, "[FRAME] slice frame=600 image=0x0000005000 order=1 level=0 z=1 nan=0 inf=0 zero=20 zero_rows=0.50/0.00/0.00/0.00/0.00/0.00/0.00/0.00 bands=0.00@0 c0=0/0.4688/0.5\n") &&
-		          Has(lines, " z=2 nan=1 inf=0 zero=0 ") && !Has(lines, " z=3 "),
+		Check(Has(lines, "[FRAME] slice frame=600 image=0x0000005000 order=1 level=0 z=1 nan=0 inf=0 zero=20 zero_rows=0.50/0.00/0.00/0.00/0.00/0.00/0.00/0.00 bands=0.00@0/16 c0=0/0.4688/0.5\n") &&
+		          Has(lines, " z=0 nan=320 inf=0 zero=0 ") && Has(lines, " z=2 nan=0 inf=0 zero=0 ") && !Has(lines, " z=3 "),
 		      "each slice has a line");
+		const auto texels = ReadAll(analyst.Folder() / "texels.txt");
+		Check(Has(texels, "[TEXELS] frame=600 image=0x0000004000 32x32 R32Sfloat level=1/2 layers=1 writer=CS_000000000000000b order=0\n"
+		                  "40000000 40000000 40000000 40000000 40000000 00000000 40000000 ") &&
+		          Has(texels, "image=0x0000004000 64x64 ") && !Has(texels, "0x0000005000"),
+		      "small levels are written out, volumes are not");
 		Check(Has(lines, "[FRAME] writer frame=600 image=0x0000005000 order=1 step=1 CS_000000000000000c passes=1 reads=0x0000004000#0\n"), "a writer line leads to what it read");
 		for (const auto* name: {"f600_00_CS_000000000000000b_0000004000.png", "f600_00_CS_000000000000000b_0000004000_m1.png", "f600_01_CS_000000000000000c_0000005000_slices.png",
 		                        "f600_01_CS_000000000000000c_0000005000_slices_marks.png"}) {

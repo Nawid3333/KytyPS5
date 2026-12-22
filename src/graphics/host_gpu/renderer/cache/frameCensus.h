@@ -6,7 +6,8 @@
 // gets small pictures and census.txt: the numbers of every image (NaN, Inf, zero texels, dark
 // tiles, bands of dark rows, mip texels that do not follow from the mip above) and, for every
 // shader that wrote it, the images that shader read, so that a defect can be followed back to its
-// source. The image lines go to the log as well. A tester only plays; nothing is left out.
+// source. texels.txt has the raw texels of small levels, such as tile masks. The image lines go to
+// the log as well. A tester only plays; nothing is left out.
 // The statistics follow Crispy81's F9 image statistics (fork commit af5720faf6).
 
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -29,10 +30,10 @@
 namespace Libs::Graphics::FrameCensus {
 
 inline constexpr uint32_t TileSize         = 8;
-inline constexpr uint32_t ZeroRows         = 8;  // zero texels are counted by y mod this
-inline constexpr uint32_t BandPeriod       = 16; // rows of tiles, or of a volume's texels
+inline constexpr uint32_t ZeroRows         = 8; // zero texels are counted by y mod this
 inline constexpr uint32_t PictureMaxWidth  = 320;
 inline constexpr uint32_t PictureMinSide   = 16;
+inline constexpr uint32_t RawMaxSide       = 64; // of a level whose texels are written out
 inline constexpr uint64_t FirstFrame       = 600;
 inline constexpr uint64_t FrameInterval    = 900;
 inline constexpr uint32_t MaxCaptures      = 24;
@@ -41,11 +42,14 @@ inline constexpr double   DarkFraction     = 0.05;
 inline constexpr double   BrightImageFloor = 0.02;
 inline constexpr double   BandSpread       = 0.15; // measured on the Saros pictures of issue 2812
 inline constexpr size_t   MaxListed        = 24;
+// The periods of rows of tiles, or of a volume's texels, that bands are looked for with.
+inline constexpr std::array<uint32_t, 2> BandPeriods {16, 8};
 
-// Dark tiles in rows that come back every BandPeriod rows; dark against the tiles around them.
+// Dark tiles in rows that come back every period rows; dark against the tiles around them.
 struct Bands {
 	double   spread = 0.0; // the share of dark tiles in row minus that in the clearest row
 	uint32_t row    = 0;   // the darkest row of the period
+	uint32_t period = BandPeriods.front();
 };
 
 // One slice of an image. The counts are texels; NaN and Inf in any channel, zero in all of them.
@@ -58,6 +62,7 @@ struct Stats {
 	std::array<double, 4>        low {};
 	std::array<double, 4>        mean {};
 	std::array<double, 4>        high {};
+	std::array<uint64_t, 4>      finite {};    // the values that low, mean and high are made of
 	std::array<double, ZeroRows> zero_rows {}; // the share of zero texels
 	uint32_t                     tiles      = 0;
 	uint32_t                     dark_tiles = 0;
@@ -125,6 +130,7 @@ struct Capture {
 	FrameUse                 use;
 	std::vector<Shot>        shots;
 	std::vector<Shot>        left; // over the byte limit; the next captures take them first
+	                               // if they fit into what volumes and mips leave
 	uint64_t                 bytes     = 0;
 	uint64_t                 record_us = 0;
 	std::span<const uint8_t> data;
@@ -143,9 +149,12 @@ struct Capture {
                                     std::span<const uint8_t> data);
 // The first and last slice and those at one and two thirds, side by side. NaN and Inf are drawn as
 // the lowest and highest value here; MakeMarks draws them alone, NaN red and Inf blue on black.
-[[nodiscard]] Picture             MakePicture(vk::Format format, vk::Extent3D extent,
-                                              std::span<const uint8_t> data);
-[[nodiscard]] Picture             MakeMarks(vk::Format format, vk::Extent3D extent,
+[[nodiscard]] Picture MakePicture(vk::Format format, vk::Extent3D extent,
+                                  std::span<const uint8_t> data);
+[[nodiscard]] Picture MakeMarks(vk::Format format, vk::Extent3D extent,
+                                std::span<const uint8_t> data);
+// One line per row, each texel as one hexadecimal number: its first byte is the last one written.
+[[nodiscard]] std::string         RawTexels(vk::Format format, vk::Extent3D extent,
                                             std::span<const uint8_t> data);
 [[nodiscard]] std::vector<Writer> Writers(const FrameUse& use, const UsedImage& image);
 [[nodiscard]] std::string         WriterList(std::span<const Writer> writers);
@@ -221,6 +230,7 @@ private:
 	std::filesystem::path m_root;
 	std::filesystem::path m_folder;
 	std::ofstream         m_lines;
+	std::ofstream         m_texels;
 	std::atomic<bool>     m_busy = false;
 	std::jthread          m_thread;
 };
