@@ -8,6 +8,7 @@
 #include "common/smallVector.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
+#include "graphics/host_gpu/renderer/cache/frameCensus.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/ownershipCensus.h"
 #include "graphics/host_gpu/renderer/cache/resolveStamp.h"
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <bitset>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <type_traits>
 #include <unordered_set>
@@ -275,7 +277,7 @@ private:
 
 	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool evicted = false);
 	[[nodiscard]] bool DownloadQueuedImages();
-	void CaptureFrameCensus(uint64_t frame);
+	void CaptureFrameCensus(uint64_t frame, std::vector<FrameCensus::WrittenImage> written);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -300,6 +302,10 @@ private:
 	bool     m_readback_linear_images  = false;
 	bool     m_readback_tiled_images   = false;
 	bool     m_readback_storage_images = false;
+
+	FrameCensus::Recorder   m_census;
+	std::unique_ptr<Buffer> m_census_buffer;
+	FrameCensus::Analyst    m_census_analyst; // after the buffer it reads
 
 	friend struct TextureCacheTestAccess;
 	friend class BufferCache;
