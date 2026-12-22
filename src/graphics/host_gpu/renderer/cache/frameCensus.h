@@ -1,10 +1,12 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_FRAMECENSUS_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_FRAMECENSUS_H_
 
-// [LAB] Tester builds only: every few seconds, the colour and storage images a frame wrote are read
-// back; each gets a line with NaN/Inf counts, dark 8x8 tiles and the shaders that bound it for
-// writing, and a small picture. The lines and pictures of a run go to a folder of its own under
-// _Shaders/census, the lines to the log as well. A tester only plays; nothing is left out.
+// [LAB] Tester builds only: every few seconds, the colour images a frame wrote are read back with
+// all their mips, volumes with all their slices. A folder of the run's own under _Shaders/census
+// gets small pictures and census.txt: the numbers of every image (NaN, Inf, zero texels, dark
+// tiles, bands of dark rows, mip texels that do not follow from the mip above) and, for every
+// shader that wrote it, the images that shader read, so that a defect can be followed back to its
+// source. The image lines go to the log as well. A tester only plays; nothing is left out.
 // The statistics follow Crispy81's F9 image statistics (fork commit af5720faf6).
 
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -18,7 +20,6 @@
 #include <map>
 #include <span>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -27,18 +28,42 @@
 
 namespace Libs::Graphics::FrameCensus {
 
+inline constexpr uint32_t TileSize         = 8;
+inline constexpr uint32_t ZeroRows         = 8;  // zero texels are counted by y mod this
+inline constexpr uint32_t BandPeriod       = 16; // rows of tiles, or of a volume's texels
+inline constexpr uint32_t PictureMaxWidth  = 320;
+inline constexpr uint32_t PictureMinSide   = 16;
+inline constexpr uint64_t FirstFrame       = 600;
+inline constexpr uint64_t FrameInterval    = 900;
+inline constexpr uint32_t MaxCaptures      = 24;
+inline constexpr uint64_t MaxCaptureBytes  = 128ull << 20u;
+inline constexpr double   DarkFraction     = 0.05;
+inline constexpr double   BrightImageFloor = 0.02;
+inline constexpr double   BandSpread       = 0.15; // measured on the Saros pictures of issue 2812
+inline constexpr size_t   MaxListed        = 24;
+
+// Dark tiles in rows that come back every BandPeriod rows; dark against the tiles around them.
+struct Bands {
+	double   spread = 0.0; // the share of dark tiles in row minus that in the clearest row
+	uint32_t row    = 0;   // the darkest row of the period
+};
+
+// One slice of an image. The counts are texels; NaN and Inf in any channel, zero in all of them.
 struct Stats {
-	uint64_t              texels   = 0;
-	uint64_t              nan      = 0;
-	uint64_t              inf      = 0;
-	uint32_t              channels = 0;
-	std::array<double, 4> low {};
-	std::array<double, 4> mean {};
-	std::array<double, 4> high {};
-	uint32_t              tiles      = 0;
-	uint32_t              dark_tiles = 0;
-	uint32_t              zero_tiles = 0;
-	bool                  decoded    = false;
+	uint64_t                     texels   = 0;
+	uint64_t                     nan      = 0;
+	uint64_t                     inf      = 0;
+	uint64_t                     zero     = 0;
+	uint32_t                     channels = 0;
+	std::array<double, 4>        low {};
+	std::array<double, 4>        mean {};
+	std::array<double, 4>        high {};
+	std::array<double, ZeroRows> zero_rows {}; // the share of zero texels
+	uint32_t                     tiles      = 0;
+	uint32_t                     dark_tiles = 0;
+	uint32_t                     zero_tiles = 0;
+	Bands                        bands;
+	bool                         decoded = false;
 };
 
 struct Picture {
@@ -47,71 +72,91 @@ struct Picture {
 	std::vector<uint8_t> rgb;
 };
 
-// A shader (its stage and hash), or a write of the emulator itself (its name and hash 0).
+// An image that a frame read or wrote.
+struct UsedImage {
+	uint32_t              index   = 0;
+	uint64_t              serial  = 0; // the slot of a freed image is used again in the same frame
+	uint64_t              address = 0;
+	vk::Format            format  = vk::Format::eUndefined;
+	vk::Extent3D          extent  = {1, 1, 1};
+	uint32_t              levels  = 1;
+	uint32_t              layers  = 1;
+	bool                  volume  = false;
+	std::vector<uint32_t> writes;            // the passes that wrote it, one after the other
+	uint32_t              order   = 0;       // among the written images, by first write
+	const char*           unread  = nullptr; // why it cannot be read back
+	const char*           pending = "none";  // where newer content waits for the next use
+};
+
+// A draw or dispatch (its stage and shader), or a write of the emulator itself (its name).
+struct Pass {
+	const char*           name = "none";
+	uint64_t              hash = 0;
+	std::vector<uint32_t> reads;        // places in FrameUse::images
+	bool                  heap = false; // it can read images of the image heap too, not listed here
+};
+
+struct FrameUse {
+	std::vector<Pass>      passes;
+	std::vector<UsedImage> images;
+};
+
+// All passes in which one shader, or one kind of write of the emulator, wrote an image.
 struct Writer {
-	const char* name = "none";
-	uint64_t    hash = 0;
-	uint32_t    step = 0; // place among all image writes of the frame
-
-	[[nodiscard]] bool Same(const Writer& other) const {
-		return hash == other.hash && std::string_view(name) == other.name;
-	}
+	const char*           name   = "none";
+	uint64_t              hash   = 0;
+	uint32_t              step   = 0; // the first of them
+	uint32_t              passes = 0;
+	std::vector<uint32_t> reads;
+	bool                  heap = false;
 };
 
-struct WrittenImage {
-	uint32_t            index  = 0;
-	uint64_t            serial = 0; // the slot of a freed image is used again in the same frame
-	Writer              last;
-	std::vector<Writer> writers; // the distinct ones, by first write
-};
-
+// One level of an image: all slices of a volume, the first layer of an array.
 struct Shot {
-	uint64_t     address = 0;
-	vk::Format   format  = vk::Format::eUndefined;
-	uint32_t     width   = 0;
-	uint32_t     height  = 0;
-	uint32_t     order   = 0; // among the images of the frame, by first write
-	uint64_t     offset  = 0;
-	uint64_t     size    = 0;
-	WrittenImage written;
+	uint32_t     image  = 0; // its place in FrameUse::images
+	uint32_t     level  = 0;
+	vk::Extent3D extent = {1, 1, 1};
+	uint64_t     offset = 0;
+	uint64_t     size   = 0;
 };
 
 struct Capture {
 	uint64_t                 frame = 0;
+	FrameUse                 use;
 	std::vector<Shot>        shots;
 	std::vector<Shot>        left; // over the byte limit; the next captures take them first
-	uint32_t                 other     = 0; // of a kind that is not read back, such as depth
 	uint64_t                 bytes     = 0;
 	uint64_t                 record_us = 0;
 	std::span<const uint8_t> data;
 };
 
-inline constexpr uint32_t TileSize         = 8;
-inline constexpr uint32_t PictureMaxWidth  = 320;
-inline constexpr uint64_t FirstFrame       = 600;
-inline constexpr uint64_t FrameInterval    = 900;
-inline constexpr uint32_t MaxCaptures      = 24;
-inline constexpr uint32_t MinImageSide     = 64;
-inline constexpr uint64_t MaxCaptureBytes  = 128ull << 20u;
-inline constexpr uint64_t SampleAllLimit   = 1ull << 21u;
-inline constexpr double   DarkFraction     = 0.05;
-inline constexpr double   BrightImageFloor = 0.02;
-inline constexpr size_t   MaxListedWriters = 24;
-
 [[nodiscard]] bool  DecodeTexel(vk::Format format, const uint8_t* texel, std::array<double, 4>& out,
                                 uint32_t& channels);
 [[nodiscard]] Stats Analyze(vk::Format format, uint32_t width, uint32_t height,
-                            std::span<const uint8_t> data);
-[[nodiscard]] Picture     MakePicture(vk::Format format, uint32_t width, uint32_t height,
-                                      std::span<const uint8_t> data);
-[[nodiscard]] std::string WriterName(const Writer& writer);
-[[nodiscard]] std::string WriterList(std::span<const Writer> writers);
+                            std::span<const uint8_t> data, uint32_t tile_size = TileSize);
+// The bands in a grid of values, one per tile.
+[[nodiscard]] Bands FindBands(std::span<const double> values, uint32_t width, uint32_t height);
+// The texels of a level that lie outside the range of the texels they cover in the level above:
+// none in a level made by minimum, maximum or average.
+[[nodiscard]] uint64_t CountOutside(vk::Format format, vk::Extent3D above,
+                                    std::span<const uint8_t> above_data, vk::Extent3D extent,
+                                    std::span<const uint8_t> data);
+// The first and last slice and those at one and two thirds, side by side. NaN and Inf are drawn as
+// the lowest and highest value here; MakeMarks draws them alone, NaN red and Inf blue on black.
+[[nodiscard]] Picture             MakePicture(vk::Format format, vk::Extent3D extent,
+                                              std::span<const uint8_t> data);
+[[nodiscard]] Picture             MakeMarks(vk::Format format, vk::Extent3D extent,
+                                            std::span<const uint8_t> data);
+[[nodiscard]] std::vector<Writer> Writers(const FrameUse& use, const UsedImage& image);
+[[nodiscard]] std::string         WriterList(std::span<const Writer> writers);
+[[nodiscard]] std::string         ReadList(const FrameUse& use, const Writer& writer);
 
 [[nodiscard]] constexpr bool IsCaptureFrame(uint64_t frame) {
 	return frame >= FirstFrame && (frame - FirstFrame) % FrameInterval == 0 &&
 	       (frame - FirstFrame) / FrameInterval < MaxCaptures;
 }
 
+// The draw or dispatch that this thread's image uses belong to.
 class WriterScope {
 public:
 	WriterScope(const char* stage, uint64_t hash);
@@ -122,28 +167,36 @@ public:
 private:
 	const char* m_stage;
 	uint64_t    m_hash;
+	uint64_t    m_scope;
 };
 
-// Which images a frame writes, and which of them a capture reads back.
+// Which images a frame reads and writes, and which of them a capture reads back.
 class Recorder {
 public:
+	[[nodiscard]] bool Recording() const { return m_recording; }
+	void               NoteRead(const UsedImage& image);
+	void               NoteHeapRead();
 	// The writer is `operation` for a write of the emulator itself, else the shader in scope.
-	void NoteWritten(uint32_t index, uint64_t serial, const char* operation = nullptr);
-	// An image that takes over the content of another one takes over its writers too.
-	void NoteCopied(uint32_t index, uint64_t serial, uint64_t source_serial);
-	// The images of the frame that ends here, by first write; empty unless it is a capture frame.
-	[[nodiscard]] std::vector<WrittenImage> EndFrame(uint64_t frame);
-	// Shares out the byte limit: the images read back least often so far come first.
-	[[nodiscard]] Capture Plan(uint64_t frame, std::vector<Shot> images, uint64_t max_bytes);
+	void NoteWritten(const UsedImage& image, const char* operation = nullptr);
+	void NoteCopied(const UsedImage& image, const UsedImage& source);
+	// The frame that ends here; empty unless it is a capture frame.
+	[[nodiscard]] FrameUse EndFrame(uint64_t frame);
+	// Shares out the byte limit. One half goes to volumes and images with mips, smallest first; the
+	// rest to those read back least often so far.
+	[[nodiscard]] Capture Plan(uint64_t frame, FrameUse use, uint64_t max_bytes);
 
 private:
-	using ImageKey = std::tuple<uint64_t, vk::Format, uint32_t, uint32_t>;
+	using ShotKey = std::tuple<uint64_t, vk::Format, uint32_t, uint32_t, uint32_t, uint32_t>;
 
-	bool                                 m_recording = false;
-	uint32_t                             m_steps     = 0;
-	std::vector<WrittenImage>            m_written;
-	std::unordered_map<uint64_t, size_t> m_positions; // by serial
-	std::map<ImageKey, uint32_t>         m_read_back;
+	uint32_t Place(const UsedImage& image);
+	uint32_t PassInScope();
+
+	bool                                   m_recording = false;
+	uint64_t                               m_scope     = 0; // of the pass m_pass
+	uint32_t                               m_pass      = 0;
+	FrameUse                               m_use;
+	std::unordered_map<uint64_t, uint32_t> m_places; // by serial
+	std::map<ShotKey, uint32_t>            m_read_back;
 };
 
 // Turns the bytes of a capture into lines and pictures, on a thread of its own.
@@ -161,8 +214,9 @@ public:
 
 private:
 	void OpenFolder();
-	void Line(const std::string& line);
+	void Line(const std::string& line, bool log = true);
 	void Run(const Capture& capture);
+	void ReportShot(const Capture& capture, const Shot& shot, std::span<const Writer> writers);
 
 	std::filesystem::path m_root;
 	std::filesystem::path m_folder;

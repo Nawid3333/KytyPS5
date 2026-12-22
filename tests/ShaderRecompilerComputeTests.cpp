@@ -354,6 +354,19 @@ struct TextureCacheTestAccess {
     cache.m_gc_tick += frames;
   }
 
+  // The folder of the frame census once its last capture is analysed; empty if that takes too long.
+  static std::filesystem::path CensusFolder(TextureCache &cache) {
+    for (uint32_t wait = 0; !cache.m_census_analyst.Claim(); ++wait) {
+      if (wait == 1000) return {};
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    cache.m_census_analyst.Finish();
+    return cache.m_census_analyst.Folder();
+  }
+  static std::span<const uint8_t> CensusBytes(const TextureCache &cache) {
+    return cache.m_census_buffer->Mapped();
+  }
+
   static std::unique_lock<TrackingSpinLock> Lock(TextureCache &cache) {
     return std::unique_lock(cache.m_lock);
   }
@@ -26445,6 +26458,7 @@ public:
   }
 
 #include "PssrGpuTests.inc"
+#include "FrameCensusGpuTests.inc"
 #include "BvhMirrorGpuTests.inc"
 #include "RayQueryTraversalGpuTests.inc"
 
@@ -61232,6 +61246,11 @@ int main(int argc, char **argv) {
     vulkan.CheckRayQueryTraversal();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--frame-census-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckFrameCensus();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--pssr-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckPssr();
@@ -61651,6 +61670,7 @@ int main(int argc, char **argv) {
   vulkan.CheckStreamBufferRing();
   vulkan.CheckStreamCopyWindow();
   vulkan.CheckResolveCache();
+  vulkan.CheckFrameCensus();
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);
