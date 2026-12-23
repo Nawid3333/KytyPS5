@@ -646,10 +646,25 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 				view_base = 0;
 			} else if (base_level >= physical_levels ||
 			           resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
-				EXIT("unsupported texture mip view changes physical layout: base=%u last=%u "
-				     "max=%u extent=%ux%ux%u tile=%u\n",
-				     base_level, last_level, max_mip, width, height, depth,
-				     static_cast<uint32_t>(tile));
+				static std::mutex                        lab_mutex;
+				static std::set<std::array<uint32_t, 8>> lab_logged;
+				std::array<uint32_t, 8>                  words {};
+				std::copy_n(descriptor.fields, words.size(), words.begin());
+				const std::scoped_lock lock {lab_mutex};
+				if (lab_logged.size() < 64u && lab_logged.insert(words).second) {
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "[TABLE] texture skipped, view past MAX_MIP: address=0x{:x} mapped={} "
+					    "{}x{}x{} base={} last={} max={} layers={} format={} tile={} heap={} "
+					    "storage={} dynamic_mip={} "
+					    "words={:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x}\n",
+					    address, m_context.IsAnyMapped(address, 1u), width, height, depth,
+					    base_level, last_level, max_mip, image_layers,
+					    static_cast<uint32_t>(format), static_cast<uint32_t>(tile), resource.heap,
+					    storage,
+					    resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic, words[0],
+					    words[1], words[2], words[3], words[4], words[5], words[6], words[7]));
+				}
+				return {.layout = vk::ImageLayout::eGeneral};
 			}
 			if (!lab_standalone) {
 				view_levels                = physical_levels - base_level;
