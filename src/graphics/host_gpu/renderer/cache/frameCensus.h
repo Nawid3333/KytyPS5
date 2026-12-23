@@ -42,6 +42,9 @@ inline constexpr double   DarkFraction     = 0.05;
 inline constexpr double   BrightImageFloor = 0.02;
 inline constexpr double   BandSpread       = 0.15; // measured on the Saros pictures of issue 2812
 inline constexpr size_t   MaxListed        = 24;
+inline constexpr uint32_t MaxMeshRecords   = 4096; // read back per capture
+inline constexpr size_t   MaxMeshLines     = 64;
+inline constexpr uint32_t MeshRecordDwords = 3; // count, instances, first index or vertex
 // The periods of rows of tiles, or of a volume's texels, that bands are looked for with.
 inline constexpr std::array<uint32_t, 2> BandPeriods {16, 8};
 
@@ -159,6 +162,41 @@ struct Capture {
 [[nodiscard]] std::vector<Writer> Writers(const FrameUse& use, const UsedImage& image);
 [[nodiscard]] std::string         WriterList(std::span<const Writer> writers);
 [[nodiscard]] std::string         ReadList(const FrameUse& use, const Writer& writer);
+
+// An indirect draw through a mesh shader in a capture frame. The task shader launches the records
+// of path=task (gpu_mesh_indirect.task); those of path=cpu were read by the command processor.
+struct MeshDraw {
+	uint64_t ms             = 0;
+	uint64_t ps             = 0;
+	bool     cpu            = false;
+	bool     indexed        = false;
+	uint32_t first_record   = 0; // of the packet
+	uint32_t records        = 0; // that this draw launches
+	uint32_t packet_records = 0;
+	uint32_t place          = 0; // of its first record among those read back
+	uint32_t read_back      = 0;
+	uint32_t index_limit    = 0;
+	uint32_t primitive_size = 1;
+	uint32_t group_step     = 1;
+	uint32_t max_groups     = 0;
+	uint32_t max_instances  = 0;
+	uint32_t max_total      = 0;
+};
+
+// The launch of one record, computed as the task shader does. A split record exceeds a limit on one
+// axis: without the wrapped launch it draws nothing.
+struct MeshLaunch {
+	uint32_t count   = 0;
+	uint32_t groups  = 0;
+	bool     split   = false;
+	bool     dropped = false;
+};
+
+[[nodiscard]] MeshLaunch LaunchMeshRecord(const MeshDraw&                             draw,
+                                          std::span<const uint32_t, MeshRecordDwords> record);
+// A summary, then one line per record: dropped and split ones first, then the largest.
+[[nodiscard]] std::vector<std::string> MeshLines(uint64_t frame, std::span<const MeshDraw> draws,
+                                                 std::span<const uint32_t> records);
 
 [[nodiscard]] constexpr bool IsCaptureFrame(uint64_t frame) {
 	return frame >= FirstFrame && (frame - FirstFrame) % FrameInterval == 0 &&

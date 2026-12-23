@@ -2562,6 +2562,7 @@ void TextureCache::RunGarbageCollector() {
 	const uint64_t   tick = m_gc_tick++;
 	if (auto use = m_census.EndFrame(tick); FrameCensus::IsCaptureFrame(tick)) {
 		CaptureFrameCensus(tick, std::move(use));
+		ReportMeshDraws(tick);
 	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
@@ -2652,6 +2653,72 @@ void TextureCache::NoteCensusWrite(ImageId id, const char* operation) {
 	if (m_census.Recording()) {
 		m_census.NoteWritten(CensusImage(id, m_slot_images[id]), operation);
 	}
+}
+
+void TextureCache::NoteMeshDraw(
+    FrameCensus::MeshDraw draw, const Buffer* source, uint64_t offset, uint32_t stride,
+    const std::array<uint32_t, FrameCensus::MeshRecordDwords>& cpu_record) {
+	using namespace FrameCensus;
+	constexpr uint64_t RecordBytes = MeshRecordDwords * sizeof(uint32_t);
+	std::scoped_lock   lock {m_lock};
+	draw.place     = m_mesh_records;
+	draw.read_back = std::min(draw.records, MaxMeshRecords - m_mesh_records);
+	m_mesh_records += draw.read_back;
+	m_mesh_draws.push_back(draw);
+	if (draw.read_back == 0) {
+		return;
+	}
+	if (m_mesh_record_buffer == nullptr) {
+		m_mesh_record_buffer = std::make_unique<Buffer>(
+		    m_graphics, m_scheduler, MemoryUsage::Download, 0,
+		    vk::BufferUsageFlagBits::eTransferDst, MaxMeshRecords * RecordBytes);
+	}
+	const auto target  = m_mesh_record_buffer->Handle();
+	const auto command = m_scheduler.Current().Handle();
+	if (source == nullptr) {
+		command.updateBuffer(target, draw.place * RecordBytes, RecordBytes, cpu_record.data());
+	} else {
+		std::vector<vk::BufferCopy> copies;
+		for (uint32_t i = 0; i < draw.read_back; i++) {
+			copies.push_back(
+			    {offset + uint64_t {i} * stride, (draw.place + i) * RecordBytes, RecordBytes});
+		}
+		const vk::MemoryBarrier before {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+		                                .dstAccessMask = vk::AccessFlagBits::eTransferRead};
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                        vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0,
+		                        nullptr);
+		command.copyBuffer(source->Handle(), target, static_cast<uint32_t>(copies.size()),
+		                   copies.data());
+	}
+	// Later writes of the records wait for the copy.
+	const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	                               .dstAccessMask = vk::AccessFlagBits::eHostRead};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                        vk::PipelineStageFlagBits::eAllCommands |
+	                            vk::PipelineStageFlagBits::eHost,
+	                        {}, 1, &after, 0, nullptr, 0, nullptr);
+}
+
+void TextureCache::ReportMeshDraws(uint64_t frame) {
+	auto       draws = std::exchange(m_mesh_draws, {});
+	const auto count = std::exchange(m_mesh_records, 0);
+	if (!m_scheduler.Active()) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[MESHTASK] frame={} draws={}: no commands to read them back\n", frame, draws.size()));
+		return;
+	}
+	m_scheduler.DeferPriorityOperation([this, frame, count, draws = std::move(draws)] {
+		std::vector<uint32_t> records(size_t {count} * FrameCensus::MeshRecordDwords);
+		if (count != 0) {
+			const auto bytes = std::as_writable_bytes(std::span {records});
+			m_mesh_record_buffer->Invalidate(0, bytes.size());
+			std::memcpy(bytes.data(), m_mesh_record_buffer->Mapped().data(), bytes.size());
+		}
+		for (const auto& line: FrameCensus::MeshLines(frame, draws, records)) {
+			Log::WriteToConsoleAndLog(line);
+		}
+	});
 }
 
 void TextureCache::CaptureFrameCensus(uint64_t frame, FrameCensus::FrameUse use) {

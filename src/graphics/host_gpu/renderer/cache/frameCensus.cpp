@@ -6,6 +6,7 @@
 #include "kytyGitVersion.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -713,6 +714,83 @@ void Recorder::NoteCopied(const UsedImage& image, const UsedImage& source) {
 		const auto place = Place(source);
 		m_use.passes.back().reads.push_back(place);
 	}
+}
+
+MeshLaunch LaunchMeshRecord(const MeshDraw&                             draw,
+                            std::span<const uint32_t, MeshRecordDwords> record) {
+	MeshLaunch launch {.count = record[0]};
+	if (draw.indexed) {
+		launch.count =
+		    std::min(launch.count, draw.index_limit - std::min(record[2], draw.index_limit));
+	}
+	if (launch.count >= draw.primitive_size) {
+		launch.groups = (launch.count - draw.primitive_size) / draw.group_step + 1u;
+	}
+	const uint64_t cells = uint64_t {launch.groups} * record[1];
+	uint64_t       width = launch.groups;
+	uint64_t       rows  = record[1];
+	launch.split         = cells != 0 && (width > draw.max_groups || rows > draw.max_instances);
+	if (launch.split) {
+		width = std::bit_floor(draw.max_groups);
+		rows  = (cells + width - 1u) / width;
+	}
+	launch.dropped = cells != 0 && (rows > draw.max_instances || rows * width > draw.max_total);
+	return launch;
+}
+
+std::vector<std::string> MeshLines(uint64_t frame, std::span<const MeshDraw> draws,
+                                   std::span<const uint32_t> records) {
+	struct Item {
+		const MeshDraw* draw;
+		uint32_t        index;
+		uint32_t        instances;
+		MeshLaunch      launch;
+	};
+	std::vector<Item> items;
+	uint64_t          total         = 0;
+	uint64_t          cpu           = 0;
+	uint64_t          empty         = 0;
+	uint64_t          split         = 0;
+	uint64_t          dropped       = 0;
+	uint32_t          max_groups    = 0;
+	uint32_t          max_instances = 0;
+	for (const auto& draw: draws) {
+		total += draw.records;
+		cpu += draw.cpu ? draw.records : 0u;
+		for (uint32_t i = 0; i < draw.read_back; i++) {
+			const auto record = records.subspan(size_t {draw.place + i} * MeshRecordDwords)
+			                        .first<MeshRecordDwords>();
+			const auto launch = LaunchMeshRecord(draw, record);
+			items.push_back({&draw, draw.first_record + i, record[1], launch});
+			empty += launch.groups == 0 || record[1] == 0 ? 1u : 0u;
+			split += launch.split ? 1u : 0u;
+			dropped += launch.dropped ? 1u : 0u;
+			max_groups    = std::max(max_groups, launch.groups);
+			max_instances = std::max(max_instances, record[1]);
+		}
+	}
+	const auto rank = [](const Item& item) {
+		return std::tuple {item.launch.dropped, item.launch.split,
+		                   uint64_t {item.launch.groups} * item.instances};
+	};
+	std::ranges::stable_sort(items, std::greater {}, rank);
+	const auto               shown = std::min(items.size(), MaxMeshLines);
+	std::vector<std::string> lines;
+	lines.push_back(fmt::format(
+	    "[MESHTASK] frame={} draws={} records={} cpu={} unread={} empty={} split={} dropped={} "
+	    "max_groups={} max_instances={} lines={} cut={}\n",
+	    frame, draws.size(), total, cpu, total - items.size(), empty, split, dropped, max_groups,
+	    max_instances, shown, items.size() - shown));
+	for (const auto& item: std::span {items}.first(shown)) {
+		const auto& draw = *item.draw;
+		lines.push_back(fmt::format(
+		    "[MESHTASK] frame={} ms={:016x} ps={:016x} path={} record={}/{} count={} instances={} "
+		    "groups={} limit={},{},{} split={:d} dropped={:d}\n",
+		    frame, draw.ms, draw.ps, draw.cpu ? "cpu" : "task", item.index, draw.packet_records,
+		    item.launch.count, item.instances, item.launch.groups, draw.max_groups,
+		    draw.max_instances, draw.max_total, item.launch.split, item.launch.dropped));
+	}
+	return lines;
 }
 
 FrameUse Recorder::EndFrame(uint64_t frame) {

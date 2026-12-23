@@ -115,6 +115,12 @@ public:
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
 	void RunGarbageCollector();
 	[[nodiscard]] bool     ReleaseIdleImages(GuestRange requested);
+	[[nodiscard]] bool     IsCensusFrame() const { return m_census.Recording(); }
+	// In a census frame, outside rendering: copies the draw's records as they are at this point of
+	// the command buffer. A record the command processor read comes as cpu_record instead.
+	void NoteMeshDraw(FrameCensus::MeshDraw draw, const Buffer* source, uint64_t offset,
+	                  uint32_t                                                   stride,
+	                  const std::array<uint32_t, FrameCensus::MeshRecordDwords>& cpu_record);
 
 private:
 	struct MetaDataInfo {
@@ -291,6 +297,7 @@ private:
 	[[nodiscard]] bool DownloadQueuedImages();
 	void               NoteCensusWrite(ImageId id, const char* operation = nullptr);
 	void               CaptureFrameCensus(uint64_t frame, FrameCensus::FrameUse use);
+	void               ReportMeshDraws(uint64_t frame);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -317,7 +324,10 @@ private:
 	bool     m_readback_tiled_images   = false;
 	bool     m_readback_storage_images = false;
 
-	FrameCensus::Recorder   m_census;
+	FrameCensus::Recorder              m_census;
+	std::vector<FrameCensus::MeshDraw> m_mesh_draws;
+	uint32_t                           m_mesh_records = 0;
+	std::unique_ptr<Buffer>            m_mesh_record_buffer;
 	std::unique_ptr<Buffer> m_census_buffer;
 	FrameCensus::Analyst    m_census_analyst; // after the buffer it reads
 

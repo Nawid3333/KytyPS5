@@ -1294,6 +1294,25 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		buffer.EndRendering();
 		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
 	}
+	if (mesh_active && emit.indirect.count != 0 && m_context.GetTextureCache().IsCensusFrame()) {
+		buffer.EndRendering();
+		m_context.GetTextureCache().NoteMeshDraw(
+		    {.ms      = vertex_stages.back().stage.module->info.shader_hash,
+		     .ps      = state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0,
+		     .cpu     = !mesh_task,
+		     .indexed = mesh_task && draw.indexed,
+		     .first_record   = emit.indirect.record,
+		     .records        = mesh_task ? emit.indirect.count : 1u,
+		     .packet_records = emit.indirect.count,
+		     .index_limit    = draw.index_count,
+		     .primitive_size = mesh.InputPrimitiveSize(),
+		     .group_step     = mesh.primitives_per_group * mesh.InputPrimitiveStep(),
+		     .max_groups     = limits.maxMeshWorkGroupCount[0],
+		     .max_instances  = limits.maxMeshWorkGroupCount[1],
+		     .max_total      = limits.maxMeshWorkGroupTotalCount},
+		    args_buffer.first, args_buffer.second, emit.indirect.stride,
+		    {draw.index_count, draw.instance_count, 0u});
+	}
 	buffer.BeginRendering(layer_split ? layer_windows.front() : rendering);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
@@ -1386,7 +1405,7 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
 	const auto index_offset = source == DrawOffsetSource::IndirectArgs ? 0 : ucfg.GetIndexOffset();
 	const auto [vertex_offset, instance_offset] =
 	    ResolveDrawOffsets(index_offset, vs, first_vertex, first_instance);
-	return DrawEmitInfo {vertex_offset, instance_offset};
+	return DrawEmitInfo {vertex_offset, instance_offset, indirect};
 }
 
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {

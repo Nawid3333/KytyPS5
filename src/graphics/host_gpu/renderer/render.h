@@ -36,11 +36,13 @@ enum class DrawOffsetSource : uint8_t {
 };
 
 // Nonzero address: the GPU reads count Vulkan indirect draw records, stride bytes apart.
+// [LAB] Zero address, nonzero count: the command processor read this record of count.
 struct DrawIndirectArgs {
 	uint64_t              address = 0;
 	uint32_t              count   = 0;
 	uint32_t              stride  = 0;
 	ShaderIndirectOffsets offsets;
+	uint32_t              record = 0;
 };
 
 struct DrawIndexArgs {

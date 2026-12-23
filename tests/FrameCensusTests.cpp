@@ -483,6 +483,56 @@ static void TestAnalyst() {
 	std::filesystem::remove_all(root);
 }
 
+void TestMeshLines() {
+	using namespace FrameCensus;
+	// Fast launch: one group per primitive of three vertices.
+	const MeshDraw list {.ms = 0xa, .ps = 0xb, .records = 4, .packet_records = 4, .read_back = 4, .index_limit = 0, .primitive_size = 3, .group_step = 3, .max_groups = 65535,
+	                     .max_instances = 65535, .max_total = 4194304};
+	const auto     launch = [](const MeshDraw& draw, uint32_t count, uint32_t instances, uint32_t first = 0) {
+		return LaunchMeshRecord(draw, std::array {count, instances, first});
+	};
+	const auto is = [](const MeshLaunch& got, uint32_t count, uint32_t groups, bool split, bool dropped) {
+		return got.count == count && got.groups == groups && got.split == split && got.dropped == dropped;
+	};
+	Check(is(launch(list, 65535 * 3, 1), 65535 * 3, 65535, false, false) && is(launch(list, 65536 * 3, 1), 65536 * 3, 65536, true, false), "one group over the axis limit splits");
+	Check(is(launch(list, 3, 65536), 3, 1, true, false) && is(launch(list, 3, 65535), 3, 1, false, false), "one instance over the axis limit splits");
+	Check(is(launch(list, 6, 2097152), 6, 2, true, false) && is(launch(list, 6, 2097153), 6, 2, true, true), "a record is dropped only past the total limit");
+	Check(is(launch(list, 65535 * 3, 65), 65535 * 3, 65535, false, true), "the total limit counts without a split too");
+	Check(is(launch(list, 2, 70000), 2, 0, false, false) && is(launch(list, 65536 * 3, 0), 65536 * 3, 65536, false, false), "an empty record is neither split nor dropped");
+	Check(is(launch(list, UINT32_MAX, UINT32_MAX), UINT32_MAX, UINT32_MAX / 3, true, true), "the product does not wrap in 32 bits");
+	auto indexed        = list;
+	indexed.indexed     = true;
+	indexed.index_limit = 9;
+	Check(is(launch(indexed, 9, 1, 3), 6, 2, false, false) && is(launch(indexed, 9, 1, 12), 0, 0, false, false), "indices past the index buffer are not read");
+
+	auto single           = list;
+	single.cpu            = true;
+	single.first_record   = 7;
+	single.records        = 1;
+	single.packet_records = 9;
+	single.place          = 4;
+	single.read_back      = 1;
+	auto unread           = list;
+	unread.place          = 5;
+	unread.read_back      = 0;
+	const std::array                draws {list, single, unread};
+	const std::array<uint32_t, 15> records {3, 1, 0, 3, 0, 0, 3, 65536, 0, 6, 2097153, 0, 6, 5, 0};
+	const auto                      lines = MeshLines(600, draws, records);
+	Check(lines.size() == 6 && lines[0] == "[MESHTASK] frame=600 draws=3 records=9 cpu=1 unread=4 empty=1 split=2 dropped=1 max_groups=2 max_instances=2097153 lines=5 cut=0\n",
+	      "the summary counts every record");
+	Check(lines[1] == "[MESHTASK] frame=600 ms=000000000000000a ps=000000000000000b path=task record=3/4 count=6 instances=2097153 groups=2 limit=65535,65535,4194304 split=1 dropped=1\n" &&
+	          Has(lines[2], " record=2/4 count=3 instances=65536 groups=1 ") && Has(lines[2], " split=1 dropped=0\n") && Has(lines[3], " path=cpu record=7/9 count=6 instances=5 ") &&
+	          Has(lines[4], " record=0/4 ") && Has(lines[5], " record=1/4 count=3 instances=0 "),
+	      "dropped and split records come first, then the largest");
+	auto many             = list;
+	many.records          = 100;
+	many.packet_records   = 100;
+	many.read_back        = 100;
+	const auto cut        = MeshLines(600, std::span {&many, 1}, std::vector<uint32_t>(300, 3));
+	Check(cut.size() == MaxMeshLines + 1 && Has(cut[0], " records=100 ") && Has(cut[0], " lines=64 cut=36\n"), "the lines are cut and the summary says so");
+	Check(MeshLines(1500, {}, {}).size() == 1, "a frame without such draws has its summary");
+}
+
 int main() {
 	TestFormats();
 	TestStatistics();
@@ -494,6 +544,7 @@ int main() {
 	TestPlan();
 	TestDetails();
 	TestAnalyst();
+	TestMeshLines();
 
 	std::printf(g_failures == 0 ? "frame_census_tests: all passed\n" : "frame_census_tests: %d failed\n", g_failures);
 	return g_failures == 0 ? 0 : 1;

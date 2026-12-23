@@ -881,7 +881,8 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 			                                    .instance_count = args.instanceCount,
 			                                    .first_vertex   = args.firstVertex,
 			                                    .first_instance = args.firstInstance,
-			                                    .offset_source  = DrawOffsetSource::IndirectArgs});
+			                                    .offset_source  = DrawOffsetSource::IndirectArgs,
+			                                    .indirect = {.count = draw_count, .record = i}});
 			continue;
 		}
 
@@ -894,7 +895,8 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		                                     .index_type_and_size = m_index_type_and_size,
 		                                     .base_vertex         = args.vertexOffset,
 		                                     .first_instance      = args.firstInstance,
-		                                     .offset_source = DrawOffsetSource::IndirectArgs});
+		                                     .offset_source       = DrawOffsetSource::IndirectArgs,
+		                                     .indirect = {.count = draw_count, .record = i}});
 	}
 }
 
