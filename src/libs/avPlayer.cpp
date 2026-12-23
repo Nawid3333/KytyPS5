@@ -721,6 +721,7 @@ public:
 			LOGF("\t avformat_find_stream_info failed: %s\n", fferr(rc).c_str());
 			return AVPLAYER_ERROR_OPERATION_FAILED;
 		}
+		LogStreams();
 		return 0;
 	}
 	int StreamCount() const { return fmt == nullptr ? 0 : static_cast<int>(fmt->nb_streams); }
@@ -1017,6 +1018,14 @@ public:
 		clock_start   = std::chrono::steady_clock::now();
 		paused_extra  = {};
 		RecordLoopBoundary(*current_audio);
+		if (logged_audio_id != audio_id) {
+			logged_audio_id = audio_id;
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "AvPlayer: first audio frame of stream {}: {} Hz, {} channels, {} bytes of 16-bit "
+			    "PCM, sync mode {}\n",
+			    *audio_id, out->details.audio.sample_rate, out->details.audio.channel_count,
+			    out->details.audio.size, sync_mode));
+		}
 		return true;
 	}
 	std::optional<int32_t> TakeWarning() {
@@ -1081,6 +1090,22 @@ private:
 		seek_video_frame_pending = false;
 		last_output_loop_offset  = 0;
 		pending_loop_warnings    = 0;
+	}
+	void LogStreams() const {
+		for (uint32_t i = 0; i < fmt->nb_streams; i++) {
+			const auto* codec   = fmt->streams[i]->codecpar;
+			const auto* profile = avcodec_profile_name(codec->codec_id, codec->profile);
+			const auto  name    = fmt::format("{} ({})", avcodec_get_name(codec->codec_id),
+			                                  profile != nullptr ? profile : "no profile");
+			if (codec->codec_type == AVMEDIA_TYPE_AUDIO) {
+				Log::WriteToConsoleAndLog(
+				    fmt::format("AvPlayer: stream {}: audio {}, {} Hz, {} channels\n", i, name,
+				                codec->sample_rate, codec->ch_layout.nb_channels));
+			} else if (codec->codec_type == AVMEDIA_TYPE_VIDEO) {
+				Log::WriteToConsoleAndLog(fmt::format("AvPlayer: stream {}: video {}, {}x{}\n", i,
+				                                      name, codec->width, codec->height));
+			}
+		}
 	}
 	void AutoEnable() {
 		for (uint32_t i = 0; i < fmt->nb_streams; i++) {
@@ -1687,6 +1712,7 @@ private:
 	bool                                     seek_video_frame_pending = false;
 	std::atomic_bool                         loop {false};
 	int32_t                                  trick_speed   = AVPLAYER_TRICK_SPEED_NORMAL;
+	std::optional<int>                       logged_audio_id;
 	uint32_t                                 sync_mode     = 0;
 	uint64_t                                 start_time_ms = 0;
 	uint64_t                                 last_output_loop_offset = 0;
@@ -1886,8 +1912,13 @@ int KYTY_SYSV_ABI AvPlayerGetStreamInfoEx(AvPlayerInternal* h, uint32_t stream_i
 }
 int KYTY_SYSV_ABI AvPlayerEnableStream(AvPlayerInternal* h, uint32_t stream_id) {
 	PRINT_NAME();
-	return h == nullptr || h->source == nullptr ? AVPLAYER_ERROR_INVALID_PARAMS
-	                                            : h->source->Enable(stream_id);
+	if (h == nullptr || h->source == nullptr) {
+		return AVPLAYER_ERROR_INVALID_PARAMS;
+	}
+	const auto rc = h->source->Enable(stream_id);
+	Log::WriteToConsoleAndLog(fmt::format("AvPlayer: enable stream {}: {:#010x}\n", stream_id,
+	                                      static_cast<uint32_t>(rc)));
+	return rc;
 }
 int KYTY_SYSV_ABI AvPlayerDisableStream(AvPlayerInternal* h, uint32_t stream_id) {
 	PRINT_NAME();
@@ -1897,8 +1928,13 @@ int KYTY_SYSV_ABI AvPlayerDisableStream(AvPlayerInternal* h, uint32_t stream_id)
 int KYTY_SYSV_ABI AvPlayerChangeStream(AvPlayerInternal* h, uint32_t old_stream_id,
                                        uint32_t new_stream_id) {
 	PRINT_NAME();
-	return h == nullptr || h->source == nullptr ? AVPLAYER_ERROR_INVALID_PARAMS
-	                                            : h->source->Change(old_stream_id, new_stream_id);
+	if (h == nullptr || h->source == nullptr) {
+		return AVPLAYER_ERROR_INVALID_PARAMS;
+	}
+	const auto rc = h->source->Change(old_stream_id, new_stream_id);
+	Log::WriteToConsoleAndLog(fmt::format("AvPlayer: change stream {} to {}: {:#010x}\n",
+	                                      old_stream_id, new_stream_id, static_cast<uint32_t>(rc)));
+	return rc;
 }
 int KYTY_SYSV_ABI AvPlayerStart(AvPlayerInternal* h) {
 	PRINT_NAME();
@@ -1981,6 +2017,9 @@ int KYTY_SYSV_ABI AvPlayerSetAvSyncMode(AvPlayerInternal* h, uint32_t sync_mode)
 	}
 	if (sync_mode > 1) {
 		return AVPLAYER_ERROR_NOT_SUPPORTED;
+	}
+	if (h->sync_mode != sync_mode) {
+		Log::WriteToConsoleAndLog(fmt::format("AvPlayer: sync mode {}\n", sync_mode));
 	}
 	h->sync_mode = sync_mode;
 	if (h->source != nullptr) {
