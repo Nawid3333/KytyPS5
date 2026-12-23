@@ -25625,9 +25625,9 @@ public:
         set_limits(1, 8, 8);
         check("wrapped groups", false, 5, 1, {0, 1});
         check("wrapped indexed groups", true, 1, 1, {0, 1});
-        set_limits(2, 1, 8);
+        set_limits(4, 1, 2);
         check("wrapped instances", false, 6, 1, {0, 1});
-        set_limits(4, 2, 8);
+        set_limits(2, 2, 8);
         check("surplus grid cells", false, 7, 1, {0, 1}, 9, false);
         set_limits(1, 8, 1);
         check("groups past the host total", false, 5, 1, {0, 1}, 9, false);

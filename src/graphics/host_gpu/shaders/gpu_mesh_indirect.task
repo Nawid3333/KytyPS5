@@ -58,8 +58,8 @@ void main() {
 	// Past a host limit on one axis, the record's groups wrap into other rows in the same order.
 	// Power-of-two rows fill a power-of-two total limit without a remainder.
 	if (groups > params.max_groups || instances > params.max_instances) {
-		width = 1u << findMSB(params.max_groups);
-		rows  = (cells + width - 1) / width;
+		width = cells <= params.max_groups ? uint(cells) : 1u << findMSB(params.max_groups);
+		rows  = width == 0 ? 0 : (cells + width - 1) / width;
 	}
 	// Past the total launch limit, where direct draws exit, the record draws nothing.
 	if (rows > params.max_instances || rows * width > params.max_total) {

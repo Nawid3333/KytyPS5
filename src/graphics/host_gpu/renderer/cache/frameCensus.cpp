@@ -731,7 +731,7 @@ MeshLaunch LaunchMeshRecord(const MeshDraw&                             draw,
 	uint64_t       rows  = record[1];
 	launch.split         = cells != 0 && (width > draw.max_groups || rows > draw.max_instances);
 	if (launch.split) {
-		width = std::bit_floor(draw.max_groups);
+		width = cells <= draw.max_groups ? cells : std::bit_floor(draw.max_groups);
 		rows  = (cells + width - 1u) / width;
 	}
 	launch.dropped = cells != 0 && (rows > draw.max_instances || rows * width > draw.max_total);
