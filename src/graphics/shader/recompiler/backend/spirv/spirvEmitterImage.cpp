@@ -1,3 +1,4 @@
+#include "common/fidelityCensus.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 #include "graphics/shader/recompiler/frontend/decode/ImageOps.h"
@@ -89,6 +90,7 @@ uint32_t ZeroF32(EmitterState& state) {
 
 uint32_t GatherMip(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                    const IR::Inst& address, const ImageSampleLayout& layout, uint32_t mip_count) {
+	Common::FidelityCensus::Note(Common::FidelityCensus::Path::GatherSingleMip);
 	auto& state = ctx.state;
 	const auto Extract = [&](uint32_t word, uint32_t first, uint32_t count) {
 		return EmitBitFieldUExtract(state, word, ConstantU32(state, first),
@@ -161,6 +163,7 @@ uint32_t CoordF32(ValueEmitContext& ctx, const IR::MemoryInfo& mem, const IR::In
 		                      : ZeroF32(state);
 	}
 	if (cube) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::CubeReconstructed);
 		values[0] = CubeAxis(state, values[0]);
 		values[1] = CubeAxis(state, values[1]);
 		if (count == 3u) values[2] = CubeLayer(state, values[2]);
@@ -359,6 +362,7 @@ uint32_t PackedOffset(ValueEmitContext& ctx, IR::Value value, ImageDimension dim
 }
 
 uint32_t HorizontalOffsets(EmitterState& state) {
+	Common::FidelityCensus::Note(Common::FidelityCensus::Path::GatherRow);
 	const auto count      = ConstantU32(state, 4);
 	const auto array_type = state.builder.Type(spv::OpTypeArray, TypeI32Vector(state, 2), count);
 	uint32_t   offsets[4] {};
@@ -404,6 +408,7 @@ uint32_t DecodeSrgb(EmitterState& state, const IR::MemoryInfo& mem, uint32_t val
 	                                              : state.profile.r8g8_srgb_views)) {
 		return value;
 	}
+	Common::FidelityCensus::Note(Common::FidelityCensus::Path::SrgbAfterFilter);
 	const auto type     = TypeF32Vector(state, 4);
 	const auto constant = [&](float scalar) {
 		const auto id = ConstantF32Value(state, scalar);
@@ -536,6 +541,7 @@ uint32_t UnpackImageGather(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uin
 }
 
 uint32_t SamplePackedUnormLz(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint32_t coord) {
+	Common::FidelityCensus::Note(Common::FidelityCensus::Path::PackedUnormSample);
 	auto& state = ctx.state;
 	const auto& image = state.program.info.images[mem.resource];
 	const auto info = ImageConversionFormat(state, mem);

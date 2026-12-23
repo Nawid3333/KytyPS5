@@ -1,8 +1,11 @@
+#include "graphics/host_gpu/renderer/deviceLossDiag.h"
 #include "common/assert.h"
+#include "common/fidelityCensus.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/frameCensus.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -58,6 +61,7 @@ bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& req
 		// A render size the upscaler can't take scales linearly.
 		const auto creation = Upscaler::Choose(request, inputs);
 		if (!creation) {
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::PssrLinear);
 			return false;
 		}
 		if (context != m_upscaler_contexts.end()) {
@@ -89,7 +93,8 @@ bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& req
 
 void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request) {
 	m_context.GetCommandScheduler().PopPendingOperations();
-	Common::LockGuard lock(m_context.GetMutex());
+	Common::LockGuard              lock(m_context.GetMutex());
+	const FrameCensus::WriterScope census_writer("PSSR", 0);
 	ShaderTextureResource input_descriptor {}, output_descriptor {};
 	std::copy_n(request.input, 8, input_descriptor.fields);
 	std::copy_n(request.output, 8, output_descriptor.fields);
@@ -294,8 +299,10 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pssr_pipeline);
 	command.pushConstants(m_pssr_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
 	                      0, sizeof(parameters), &parameters);
+	const auto diag_pssr = DeviceLossDiag::BeginInternal(command, "renderPssr.cpp:297");
 	command.dispatch((parameters.output_size[0] + 7) / 8,
 	                 (parameters.output_size[1] + 7) / 8, 1);
+	DeviceLossDiag::End(command, diag_pssr);
 	ShaderAccessBarrier(command, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
 }

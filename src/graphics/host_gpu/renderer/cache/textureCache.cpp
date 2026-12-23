@@ -4,12 +4,15 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/fidelityCensus.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/frameCensus.h"
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -22,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cinttypes>
 #include <cstring>
 #include <fmt/format.h>
@@ -128,6 +132,17 @@ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 	}
 	clear.float32 = channels;
 	return true;
+}
+
+[[nodiscard]] FrameCensus::UsedImage CensusImage(ImageId id, const Image& image) {
+	return {.index   = id.index,
+	        .serial  = image.serial,
+	        .address = image.info.data.address,
+	        .format  = image.backing.format,
+	        .extent  = image.backing.extent,
+	        .levels  = image.backing.mip_levels,
+	        .layers  = image.backing.layers,
+	        .volume  = image.backing.image_type == vk::ImageType::e3D};
 }
 
 } // namespace
@@ -598,6 +613,10 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		destination.MarkGpuModified();
 	}
 	destination.ClearBufferModified();
+	if (m_census.Recording()) {
+		m_census.NoteCopied(CensusImage(destination_id, destination),
+		                    CensusImage(source_id, source));
+	}
 }
 
 void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint32_t mip,
@@ -613,6 +632,10 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 		EXIT("TextureCache: invalid mip-copy ownership or sample count\n");
 	}
 	destination.CopyMip(source, mip, layer);
+	if (m_census.Recording()) {
+		m_census.NoteCopied(CensusImage(destination_id, destination),
+		                    CensusImage(source_id, source));
+	}
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
 	}
@@ -1049,12 +1072,22 @@ void TextureCache::InitializeImage(ImageId id) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
+		SpeedLog::TextureUpload(
+		    image.info,
+		    {.image       = reinterpret_cast<uint64_t>(static_cast<VkImage>(image.backing.image)),
+		     .cpu_written = image.IsCpuDirty(),
+		     .gpu_written = image.IsBufferModified(),
+		     .writer      = image.speed_writer,
+		     .written_bytes = image.speed_written_bytes});
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
 		UploadImage(image, *source, source_offset);
+		if (image.IsBufferModified() || image.IsGpuModified()) {
+			NoteCensusWrite(id, image.IsBufferModified() ? "buffer" : "memory");
+		}
 		image.ClearBufferModified();
 	}
 	image.RefreshComplete();
@@ -1171,6 +1204,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 					}
 				}
 				command.endRendering();
+				NoteCensusWrite(id, "clear");
 				CommitGpuWrite(image);
 				return;
 			}
@@ -1234,6 +1268,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 }
 
 void TextureCache::RefreshImage(ImageId id) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::TextureUploads);
 	auto& image = m_slot_images[id];
 	if (image.depth_id &&
 	    (m_slot_images[image.depth_id].info.metadata.stencil_compressed ||
@@ -1335,6 +1370,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 }
 
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Textures);
 	ValidateImageDesc(desc);
 	EXIT_IF(desc.info.data.Empty());
 	const auto metadata_base_layer = desc.view_info.base_layer;
@@ -1506,6 +1542,7 @@ ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool e
 }
 
 vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Textures);
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	TouchImage(image);
@@ -1527,8 +1564,13 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 		}
 	}
 	switch (desc.type) {
-		case BindingType::Texture: break;
+		case BindingType::Texture:
+			if (m_census.Recording()) {
+				m_census.NoteRead(CensusImage(id, image));
+			}
+			break;
 		case BindingType::Storage:
+			NoteCensusWrite(id);
 			CommitGpuWrite(image);
 			TrackImageDownload(id, image);
 			if (first_write) {
@@ -1549,6 +1591,7 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	TouchImage(image);
 	image.usage.render_target = true;
 	RefreshImage(id);
+	NoteCensusWrite(id);
 	CommitGpuWrite(image);
 	TrackImageDownload(id, image);
 	return image.FindView(desc.view_info);
@@ -1596,6 +1639,7 @@ void TextureCache::MarkGpuWritten(ImageId id) {
 	if (!image.registered || image.depth_id) {
 		EXIT("TextureCache: cannot mark an unavailable image GPU-written\n");
 	}
+	NoteCensusWrite(id, "resolve");
 	TrackImage(id);
 	CommitGpuWrite(image);
 	if (image.info.HasSeparateStencil()) {
@@ -1609,6 +1653,7 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
+	m_buffer_cache.SupersedePublishes(image.info.data.address, image.info.data.size);
 	image.ClearBufferModified();
 	image.RefreshComplete();
 	image.MarkGpuModified();
@@ -1709,6 +1754,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 			EXIT("TextureCache: image clear retained guest ownership\n");
 		}
 	}
+	NoteCensusWrite(id, "clear");
 	if (image.info.HasSeparateStencil() && (range.aspectMask & vk::ImageAspectFlagBits::eStencil)) {
 		const auto stencil_id = AssociateStencil(id, image.info.stencil);
 		if (!full_subresources) {
@@ -1905,6 +1951,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	}
 	ForgetMetadataChecks(image.info.data.address, copy_size);
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
+	MarkUnsubmittedWrite(image.info.data.address, copy_size);
 	return true;
 }
 
@@ -1988,6 +2035,8 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 		}
 		image.ClearGpuModified();
 		image.MarkBufferModified();
+		image.speed_writer        = SpeedLog::g_writer;
+		image.speed_written_bytes = size;
 	});
 }
 
@@ -2389,6 +2438,9 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
+	if (auto use = m_census.EndFrame(tick); FrameCensus::IsCaptureFrame(tick)) {
+		CaptureFrameCensus(tick, std::move(use));
+	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
@@ -2471,6 +2523,76 @@ bool TextureCache::DownloadQueuedImages() {
 	}
 	m_download_images.clear();
 	return downloaded;
+}
+
+void TextureCache::NoteCensusWrite(ImageId id, const char* operation) {
+	if (m_census.Recording()) {
+		m_census.NoteWritten(CensusImage(id, m_slot_images[id]), operation);
+	}
+}
+
+void TextureCache::CaptureFrameCensus(uint64_t frame, FrameCensus::FrameUse use) {
+	const auto begin = std::chrono::steady_clock::now();
+	if (!m_scheduler.Active() || !m_census_analyst.Claim()) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("[FRAME] no capture at frame {}: {}\n", frame,
+		                m_scheduler.Active() ? "the one before is still analysed" : "no commands"));
+		return;
+	}
+	for (auto& used: use.images) {
+		const auto* image = m_slot_images.try_get(ImageId {used.index});
+		if (image == nullptr || !image->registered || image->serial != used.serial ||
+		    image->backing.image == nullptr) {
+			used.unread = "freed";
+			continue;
+		}
+		if (image->depth_id || image->info.IsDepth()) {
+			used.unread = "depth";
+		} else if (image->info.IsBlock()) {
+			used.unread = "block";
+		} else if (image->backing.samples != 1) {
+			used.unread = "samples";
+		}
+		used.pending = image->IsBufferModified()       ? "buffer"
+		               : image->IsDefinitelyCpuDirty() ? "memory"
+		                                               : "none";
+	}
+	auto capture = m_census.Plan(frame, std::move(use), FrameCensus::MaxCaptureBytes);
+	if (capture.shots.empty()) {
+		m_census_analyst.Submit(std::move(capture));
+		return;
+	}
+	if (m_census_buffer == nullptr) {
+		m_census_buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download,
+		                                           0, vk::BufferUsageFlagBits::eTransferDst,
+		                                           FrameCensus::MaxCaptureBytes);
+	}
+	for (const auto& shot: capture.shots) {
+		vk::BufferImageCopy copy {};
+		copy.bufferOffset     = shot.offset;
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, shot.level, 0, 1};
+		copy.imageExtent      = shot.extent;
+		m_slot_images[ImageId {capture.use.images[shot.image].index}].Download(
+		    {&copy, 1}, m_census_buffer->Handle(), shot.offset, shot.size);
+	}
+	vk::BufferMemoryBarrier barrier {};
+	barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+	barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.buffer              = m_census_buffer->Handle();
+	barrier.size                = capture.bytes;
+	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
+	                                               1, &barrier, 0, nullptr);
+	capture.data      = m_census_buffer->Mapped();
+	capture.record_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+	                                              std::chrono::steady_clock::now() - begin)
+	                                              .count());
+	m_scheduler.DeferPriorityOperation([this, capture = std::move(capture)]() mutable {
+		m_census_buffer->Invalidate(0, m_census_buffer->Size());
+		m_census_analyst.Submit(std::move(capture));
+	});
 }
 
 } // namespace Libs::Graphics

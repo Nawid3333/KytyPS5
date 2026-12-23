@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 
 #include "common/assert.h"
@@ -238,6 +239,7 @@ static TextureCache::ImageDesc MakeDepthTargetDesc(const CommandBuffer& buffer,
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepthInfo& r) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::RenderTargets);
 	KYTY_PROFILER_FUNCTION();
 	r = {};
 

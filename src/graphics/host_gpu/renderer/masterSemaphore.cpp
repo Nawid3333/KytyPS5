@@ -3,6 +3,10 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
+#include "graphics/host_gpu/renderer/deviceLossDiag.h"
+
+#include <chrono>
 
 namespace Libs::Graphics {
 
@@ -25,6 +29,9 @@ MasterSemaphore::~MasterSemaphore() {
 void MasterSemaphore::Refresh() {
 	uint64_t   counter = 0;
 	const auto result  = m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);
+	if (result != vk::Result::eSuccess) {
+		DeviceLossDiag::Report("vkGetSemaphoreCounterValue", result, KnownGpuTick());
+	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 
 	auto known = m_gpu_tick.load(std::memory_order_acquire);
@@ -35,6 +42,7 @@ void MasterSemaphore::Refresh() {
 }
 
 void MasterSemaphore::Wait(uint64_t tick) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::GpuWait);
 	if (IsFree(tick)) {
 		return;
 	}
@@ -50,7 +58,13 @@ void MasterSemaphore::Wait(uint64_t tick) {
 
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
+	const auto start  = std::chrono::steady_clock::now();
 	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+	SpeedLog::GpuWait(static_cast<uint64_t>(
+	    std::chrono::nanoseconds(std::chrono::steady_clock::now() - start).count()));
+	if (result != vk::Result::eSuccess) {
+		DeviceLossDiag::Report("vkWaitSemaphores", result, KnownGpuTick());
+	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 	Refresh();
 }

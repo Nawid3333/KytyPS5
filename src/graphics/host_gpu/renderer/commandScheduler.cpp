@@ -1,8 +1,10 @@
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/deviceLossDiag.h"
 
 #include <algorithm>
 #include <optional>
@@ -38,6 +40,12 @@ size_t CommandScheduler::CommandPool::Grow() {
 	EXIT_IF(m_graphics.device.allocateCommandBuffers(&allocate, m_buffers.data() + first) !=
 	        vk::Result::eSuccess);
 	return first;
+}
+
+vk::CommandBuffer CommandScheduler::CommandPool::Reserve() {
+	const auto index = Grow();
+	m_ticks[index]   = UINT64_MAX;
+	return m_buffers[index];
 }
 
 vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
@@ -76,11 +84,41 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
     : m_master(graphics), m_context(context), m_graphics(graphics),
-      m_command_pool(graphics, m_master), m_command(*this),
-      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {}
+      m_command_pool(graphics, m_master), m_detached_command(m_command_pool.Reserve()),
+      m_command(*this),
+      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
+	const vk::FenceCreateInfo create {};
+	EXIT_NOT_IMPLEMENTED(graphics.device.createFence(&create, nullptr, &m_detached_fence) !=
+	                     vk::Result::eSuccess);
+}
 
 CommandScheduler::~CommandScheduler() {
 	Shutdown();
+	m_graphics.device.destroyFence(m_detached_fence);
+}
+
+vk::CommandBuffer CommandScheduler::BeginDetached() {
+	CheckActive();
+	vk::CommandBufferBeginInfo begin {};
+	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+	EXIT_NOT_IMPLEMENTED(m_detached_command.begin(&begin) != vk::Result::eSuccess);
+	return m_detached_command;
+}
+
+void CommandScheduler::SubmitDetached() {
+	EXIT_NOT_IMPLEMENTED(m_detached_command.end() != vk::Result::eSuccess);
+	vk::SubmitInfo submit {};
+	submit.commandBufferCount = 1;
+	submit.pCommandBuffers    = &m_detached_command;
+	{
+		Common::LockGuard lock(m_graphics.queue_mutex);
+		EXIT_NOT_IMPLEMENTED(m_graphics.queue.submit(1, &submit, m_detached_fence) !=
+		                     vk::Result::eSuccess);
+	}
+	EXIT_NOT_IMPLEMENTED(m_graphics.device.waitForFences(1, &m_detached_fence, VK_TRUE,
+	                                                     UINT64_MAX) != vk::Result::eSuccess);
+	EXIT_NOT_IMPLEMENTED(m_graphics.device.resetFences(1, &m_detached_fence) !=
+	                     vk::Result::eSuccess);
 }
 
 void CommandScheduler::Shutdown() {
@@ -217,12 +255,19 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 	operation();
 }
 
+bool CommandScheduler::HasPriorityOperationsSince(uint64_t tick) {
+	std::lock_guard lock(m_operation_mutex);
+	return m_priority_active_tick >= tick ||
+	       (!m_priority_operations.empty() && m_priority_operations.back().tick >= tick);
+}
+
 bool CommandScheduler::HasPendingPriorityOperations() {
 	std::lock_guard lock(m_operation_mutex);
 	return !m_priority_operations.empty() || m_priority_active_tick != 0;
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
+	const SpeedLog::WaitScope wait_scope(SpeedLog::WAIT_BACKGROUND);
 	while (!stop.stop_requested()) {
 		PendingOperation operation;
 		{
@@ -301,6 +346,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Submit);
 	EXIT_IF(m_command.IsInvalid());
 
 	m_command.End();
@@ -336,6 +382,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
 	if (result != vk::Result::eSuccess) {
+		DeviceLossDiag::Report("vkQueueSubmit", result, m_master.KnownGpuTick());
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 

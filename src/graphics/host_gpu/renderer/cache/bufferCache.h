@@ -13,6 +13,7 @@
 
 #include <array>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -101,8 +102,20 @@ public:
 	// Queue after the range's state change becomes visible, or a drain could consume it first.
 	void               QueueBdaSync(uint64_t vaddr, uint64_t size);
 	void               RunGarbageCollector();
+	void               PublishReadHot();
+	void               DecayReadHot();
+	void               SupersedeAllPublishes();
+	void               SupersedePublishes(uint64_t vaddr, uint64_t size);
+	void               RecordPendingWrites(bool address_writes = false);
 
 private:
+	struct PublishEntry {
+		uint64_t vaddr      = 0;
+		uint64_t size       = 0;
+		bool     superseded = false;
+	};
+	using PublishBatch = std::vector<PublishEntry>;
+
 	friend struct BufferCacheTestAccess;
 
 	bool IsBufferInvalid(BufferId id) const { return !id || m_slot_buffers[id].is_deleted; }
@@ -152,8 +165,15 @@ private:
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>
-	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool      DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size,
+	                                             bool detached = false);
+	[[nodiscard]] RangeSet& UnsubmittedWrites();
+	void                    MarkUnsubmittedWrite(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool      ClipToSubmittedWrites(uint64_t vaddr, uint64_t size, uint64_t& start,
+	                                              uint64_t& end);
 	void               ForgetMetadataChecks(uint64_t vaddr, uint64_t size);
+	void               NoteReadHot(uint64_t vaddr, uint64_t size);
+	void               ConfirmPublish(const std::shared_ptr<PublishBatch>& batch);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -165,6 +185,8 @@ private:
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
 	RangeSet                                          m_gpu_modified_ranges;
+	RangeSet                                           m_unsubmitted_writes;
+	uint64_t                                           m_unsubmitted_tick = 0;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	static constexpr uint32_t                         HTILE_RANGES_STATE = 4;
@@ -183,6 +205,11 @@ private:
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
 	uint64_t m_gc_tick            = 0;
+	std::map<uint64_t, uint64_t>                      m_hot_pages;
+	RangeSet                                          m_hot_ranges;
+	RangeSet                                          m_publish_ranges;
+	std::vector<std::shared_ptr<PublishBatch>>        m_inflight_publishes;
+	uint64_t                                          m_hot_flip = 0;
 };
 
 } // namespace Libs::Graphics

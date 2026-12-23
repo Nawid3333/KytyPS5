@@ -1,6 +1,8 @@
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 
 #include "common/assert.h"
+#include "common/fidelityCensus.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -42,6 +44,7 @@ static bool DccAlphaOnMsb(const HW::ColorInfo& info) {
 void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColorInfo& r,
                                               uint32_t rt_slot, bool ignore_target_mask,
                                               bool exact_format) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::RenderTargets);
 	KYTY_PROFILER_FUNCTION();
 	const auto& hw = buffer.GetRegisters();
 
@@ -75,6 +78,7 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	// TODO(PPSA24156): Replace this 2x MSAA approximation with proper 4-coverage/2-fragment EQAA.
 	const bool approximate_eqaa = rt.attrib.num_samples == 2 && rt.attrib.num_fragments == 1;
 	if (approximate_eqaa) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::EqaaAsMsaa);
 		static std::atomic_bool logged = false;
 		if (!logged.exchange(true, std::memory_order_relaxed)) {
 			Log::WriteToConsoleAndLog(

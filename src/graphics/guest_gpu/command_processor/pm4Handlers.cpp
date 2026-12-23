@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/fidelityCensus.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
@@ -498,6 +499,7 @@ KYTY_CP_OP_PARSER(CpOpGetLodStats) {
 	// reports its id (dword 0 bits 24-31) and finest sampled mip 15 (dword 1 bits 24-27), i.e. no
 	// samples. A non-zero dword 0 then marks the report complete.
 	if (dst != nullptr && buffer_size >= 64) {
+		Common::FidelityCensus::Note(Common::FidelityCensus::Path::LodStatsPlaceholder);
 		const auto slots = std::min((buffer_size - 64) / 8, 256u);
 		for (uint32_t slot = 0; slot < slots; slot++) {
 			dst[16 + slot * 2]     = slot << 24u;
