@@ -487,6 +487,9 @@ void DefineInputs(EmitterState& state) {
 		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
 		add_builtin(IR::StageInputKind::NumWorkgroups, 3, "gl_NumWorkGroups");
 	}
+	if (state.program.stage == ShaderType::Mesh && state.input_info.vertex->indirect_draw) {
+		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
+	}
 	if (HasLinearWorkgroup(state)) {
 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
 		if (std::ranges::any_of(state.inputs, [](const InputBinding& input) {
@@ -756,6 +759,9 @@ void DefineModule(EmitterState& state) {
 			state.mesh_payload = DefineInterfaceVariable(
 			    state, state.builder.Type(spv::OpTypeArray, TypeU32(state), count),
 			    spv::StorageClassTaskPayloadWorkgroupEXT, "payload");
+			state.mesh_group_index = state.builder.DefineGlobalVariable(
+			    TypePointer(state, spv::StorageClassPrivate, TypeU32(state)),
+			    spv::StorageClassPrivate);
 		}
 	}
 	if (state.program.stage == ShaderType::TessellationControl ||
