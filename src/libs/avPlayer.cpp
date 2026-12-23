@@ -69,6 +69,8 @@ constexpr uint32_t AVPLAYER_DEMUX_BUFFER_DEFAULT   = 4 * 1024 * 1024;
 constexpr uint32_t AVPLAYER_DEMUX_BUFFER_MIN       = 128 * 1024;
 constexpr uint32_t AVPLAYER_DEMUX_BUFFER_MAX       = 32 * 1024 * 1024;
 constexpr int      AVPLAYER_AUDIO_BUFFERS          = 8;
+constexpr double   PACE_PERIOD_MS                  = 10000;
+constexpr uint64_t PACE_AUDIO_LAG_MS               = 50;
 
 enum AvPlayerUriType : uint32_t { AvPlayerUriTypeSource = 0 };
 enum AvPlayerSourceType : uint32_t {
@@ -555,6 +557,10 @@ public:
 		std::lock_guard lock(mutex);
 		return queue.empty();
 	}
+	size_t Size() const {
+		std::lock_guard lock(mutex);
+		return queue.size();
+	}
 	void Clear() {
 		std::lock_guard lock(mutex);
 		queue.clear();
@@ -566,6 +572,26 @@ private:
 	mutable std::mutex      mutex;
 	std::condition_variable available;
 	std::deque<T>           queue;
+};
+
+struct PaceCount {
+	uint32_t calls     = 0;
+	uint32_t empty     = 0;
+	uint32_t frames    = 0;
+	double   ms        = 0;
+	int64_t  ahead_min = INT64_MAX;
+	int64_t  ahead_max = INT64_MIN;
+	void     Take(double length_ms, int64_t ahead) {
+		frames++;
+		ms += length_ms;
+		ahead_min = std::min(ahead_min, ahead);
+		ahead_max = std::max(ahead_max, ahead);
+	}
+	std::string Text() const {
+		return fmt::format("{} calls, {} empty, {} frames = {:.0f} ms, {}..{} ms ahead of the clock",
+		                   calls, empty, frames, ms, frames != 0 ? ahead_min : 0,
+		                   frames != 0 ? ahead_max : 0);
+	}
 };
 
 struct ReadyFrame {
@@ -909,6 +935,7 @@ public:
 	}
 	uint64_t CurrentTime() const {
 		std::lock_guard lock(mutex);
+		pace_time_calls++;
 		return CurrentTimeNoLock();
 	}
 	int Jump(uint64_t ms) {
@@ -975,9 +1002,14 @@ public:
 			auto now = CurrentTimeNoLock();
 			return now == 0 || candidate.info.time_stamp + candidate.timestamp_offset <= now;
 		});
+		NotePace();
+		pace_video.calls++;
 		if (!frame) {
+			pace_video.empty++;
 			return false;
 		}
+		pace_video.Take(0, static_cast<int64_t>(frame->info.time_stamp + frame->timestamp_offset) -
+		                       static_cast<int64_t>(CurrentTimeNoLock()));
 		if (current_video) {
 			video_buffers.Push(std::move(current_video->buffer));
 		}
@@ -999,7 +1031,10 @@ public:
 			return false;
 		}
 		auto frame = audio_frames.TryPop();
+		NotePace();
+		pace_audio.calls++;
 		if (!frame) {
+			pace_audio.empty++;
 			return false;
 		}
 		if (current_audio) {
@@ -1014,9 +1049,18 @@ public:
 		out->details.audio.size          = current_audio->info.details.audio.size;
 		std::memcpy(out->details.audio.language_code,
 		            current_audio->info.details.audio.language_code, 4);
-		start_time_ms = current_audio->info.time_stamp + current_audio->timestamp_offset;
-		clock_start   = std::chrono::steady_clock::now();
-		paused_extra  = {};
+		const auto  audio_time = current_audio->info.time_stamp + current_audio->timestamp_offset;
+		const auto  clock      = CurrentTimeNoLock();
+		const auto& audio_info = out->details.audio;
+		const auto  second     = sizeof(int16_t) * audio_info.channel_count * audio_info.sample_rate;
+		pace_audio.Take(second != 0 ? 1000.0 * audio_info.size / static_cast<double>(second) : 0,
+		                static_cast<int64_t>(audio_time) - static_cast<int64_t>(clock));
+		if (sync_mode == 0 || !pace_own_clock || clock > audio_time + PACE_AUDIO_LAG_MS) {
+			start_time_ms = audio_time;
+			clock_start   = std::chrono::steady_clock::now();
+			paused_extra  = {};
+			pace_clock_sets++;
+		}
 		RecordLoopBoundary(*current_audio);
 		if (logged_audio_id != audio_id) {
 			logged_audio_id = audio_id;
@@ -1090,6 +1134,29 @@ private:
 		seek_video_frame_pending = false;
 		last_output_loop_offset  = 0;
 		pending_loop_warnings    = 0;
+	}
+	void NotePace() {
+		const auto now = std::chrono::steady_clock::now();
+		const auto ms  = std::chrono::duration<double, std::milli>(now - pace_start).count();
+		if (sync_mode == 0 || ms < PACE_PERIOD_MS) {
+			return;
+		}
+		if (pace_audio.calls + pace_video.calls != 0 && ms < 2 * PACE_PERIOD_MS) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "AvPlayer: pace over {:.0f} ms, clock {}: moved {} ms, read {} times, set by audio {} "
+			    "times; audio {}; video {}; ready audio {}, video {}\n",
+			    ms, pace_own_clock ? "own" : "follows audio",
+			    static_cast<int64_t>(CurrentTimeNoLock()) - static_cast<int64_t>(pace_clock_from),
+			    pace_time_calls, pace_clock_sets, pace_audio.Text(), pace_video.Text(),
+			    audio_frames.Size(), video_frames.Size()));
+			pace_own_clock = !pace_own_clock;
+		}
+		pace_start      = now;
+		pace_clock_from = CurrentTimeNoLock();
+		pace_time_calls = 0;
+		pace_clock_sets = 0;
+		pace_audio      = {};
+		pace_video      = {};
 	}
 	void LogStreams() const {
 		for (uint32_t i = 0; i < fmt->nb_streams; i++) {
@@ -1713,6 +1780,13 @@ private:
 	std::atomic_bool                         loop {false};
 	int32_t                                  trick_speed   = AVPLAYER_TRICK_SPEED_NORMAL;
 	std::optional<int>                       logged_audio_id;
+	PaceCount                                pace_audio;
+	PaceCount                                pace_video;
+	mutable uint32_t                         pace_time_calls = 0;
+	uint32_t                                 pace_clock_sets = 0;
+	uint64_t                                 pace_clock_from = 0;
+	bool                                     pace_own_clock  = false;
+	std::chrono::steady_clock::time_point    pace_start {};
 	uint32_t                                 sync_mode     = 0;
 	uint64_t                                 start_time_ms = 0;
 	uint64_t                                 last_output_loop_offset = 0;
