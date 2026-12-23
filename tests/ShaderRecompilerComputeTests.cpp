@@ -52483,16 +52483,21 @@ constexpr std::array kWaveReductions{kWaveMinimum,
     WaveReduction{"ComputeWave64Xor", nullptr, "OpGroupNonUniformBitwiseXor",
         ShaderOpcode::V_XOR_B32, ShaderOpcode::S_XOR_B32, 0x1du, 0x12u, 0u}};
 
-// Reduces v13 into v0.
-void AppendWave64Reduction(std::vector<u32> &code, const WaveReduction &op) {
+// Scans v13 of each 16-lane row with every lane on.
+void AppendRowScan(std::vector<u32> &code, u32 vector_op, u32 identity) {
   code.insert(code.end(), {EncodeSop1(0x04, 24, 126), // Save contributing lanes.
                           EncodeSop1(0x28, 106, 126)});
-  AppendSMovLiteral(&code, 26, op.identity);
+  AppendSMovLiteral(&code, 26, identity);
   AppendVop3(&code, 0x101, 13, 26, Vgpr(13), 24);
   for (u32 shift : {1u, 2u, 4u, 8u}) {
-    code.push_back(EncodeVop2(op.vector_op, 13, 250, 13));
+    code.push_back(EncodeVop2(vector_op, 13, 250, 13));
     code.push_back(EncodeVop2Dpp(13, 0x110u + shift));
   }
+}
+
+// Reduces v13 into v0.
+void AppendWave64Reduction(std::vector<u32> &code, const WaveReduction &op) {
+  AppendRowScan(code, op.vector_op, op.identity);
   // RDNA2 wave64 reduction from PS 964747887d898821, PCs 0x224..0x244.
   code.insert(code.end(), {0xd778100cu, 0x0305830du,
       EncodeVop2(op.vector_op, 13, Vgpr(13), 12), EncodeSop1(0x04, 126, 106),
@@ -52569,6 +52574,62 @@ TestCase ComputeWave64Reduction(const WaveReduction &op, bool masked = false) {
   test.opcodes = Wave64ReductionOpcodes(op);
   test.required_spirv = {op.spirv};
   return test;
+}
+
+// A group that fills half a wave takes the float minimum over the whole wave, as Saros'
+// CS 66136cf95507bfd4 does: its second READLANE names a lane no thread of the group has.
+TestCase PartialWaveFloatMinimum(u32 wave_size) {
+  using O = ShaderOpcode;
+  constexpr u32 min_f32 = 0x0f, infinity = 0x7f800000u;
+  const u32 threads = wave_size / 2;
+  TestCase test;
+  test.name = wave_size == 64 ? "PartialWave64FloatMinimum" : "PartialWave32FloatMinimum";
+  auto &code = test.code;
+  code = {EncodeVop2(0x1a, 20, InlineU32(3), 1), EncodeVop2(0x25, 20, Vgpr(20), 0)};
+  AppendVMovU32(&code, 13, 100);
+  code.push_back(EncodeVop2(0x26, 13, Vgpr(13), 20)); // 100 - thread index.
+  code.push_back(EncodeVop1(0x06, 13, Vgpr(13)));
+  AppendRowScan(code, min_f32, infinity);
+  if (wave_size == 64) {
+    code.insert(code.end(), {0xd778100cu, 0x0305830du, EncodeVop2(min_f32, 13, Vgpr(13), 12)});
+  }
+  code.push_back(EncodeSop1(0x04, 126, 106));
+  AppendVop3(&code, 0x360, 6, Vgpr(13), InlineU32(threads - 1));
+  AppendVop3(&code, 0x360, 7, Vgpr(13), InlineU32(wave_size - 1));
+  AppendVop3(&code, 0x100 + min_f32, 2, 6, 7);
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 20, 0);
+  // Lanes without a thread must not write.
+  AppendVMovU32(&code, 3, 1);
+  AppendVMovU32(&code, 4, threads);
+  code.push_back(EncodeVop2(0x25, 4, Vgpr(20), 4));
+  code.push_back(EncodeVop2(0x1a, 4, InlineU32(2), 4));
+  AppendBufferStoreOpcode(&code, 0x32, 3, 4, false);
+  AppendEnd(&code);
+  test.expected.assign(threads, std::bit_cast<u32>(static_cast<float>(101 - threads)));
+  test.expected.insert(test.expected.end(), threads, 1u);
+  test.initial.resize(test.expected.size());
+  test.opcodes = {O::S_ORN2_SAVEEXEC_B64, O::V_MIN_F32, O::V_READLANE_B32,
+                  O::BUFFER_STORE_DWORD, O::BUFFER_ATOMIC_ADD};
+  test.compute_info.threads_num[0] = 8;
+  test.compute_info.threads_num[1] = threads / 8;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 2;
+  test.compute_info.wave_size = wave_size;
+  test.has_compute_info = true;
+  return test;
+}
+
+void CheckPartialWaveWorkgroups() {
+  const auto check = [](TestCase test, u32 host_subgroup_size, const char *local_size) {
+    test.required_spirv = {local_size};
+    CompileCase(test, host_subgroup_size);
+  };
+  check(PartialWaveFloatMinimum(64), 64, "LocalSize 64 1 1");
+  check(PartialWaveFloatMinimum(64), 32, "LocalSize 32 1 1");
+  check(PartialWaveFloatMinimum(32), 64, "LocalSize 32 1 1");
+  check(PartialWaveFloatMinimum(32), 32, "LocalSize 32 1 1");
+  // Without a read of another lane the group keeps its shape.
+  check(Wave64PartialMultidimensionalWorkgroup(), 64, "LocalSize 8 3 4");
 }
 
 GraphicsCase GraphicsInterpolationExport() {
@@ -53508,6 +53569,7 @@ std::vector<TestCase> MakeCases() {
   cases.push_back(VectorReadFirstLaneExecMasks(32));
   cases.push_back(VectorReadFirstLaneExecMasks(64));
   for (const auto &op : kWaveReductions) cases.push_back(ComputeWave64Reduction(op));
+  for (const u32 wave_size : {32u, 64u}) cases.push_back(PartialWaveFloatMinimum(wave_size));
   cases.push_back(ComputeWave64Reduction(kWaveMinimum, true));
   AddCase(VectorDppBankMaskPreservesDestination);
   for (const bool row_shift : {false, true})
@@ -61434,8 +61496,14 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, GraphicsDsOrderedCountSkipsHelperLanes());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--partial-wave-compile") == 0) {
+    CheckPartialWaveWorkgroups();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--dpp-only") == 0) {
+    CheckPartialWaveWorkgroups();
     VulkanHarness vulkan;
+    for (const u32 wave_size : {32u, 64u}) RunCase(&vulkan, PartialWaveFloatMinimum(wave_size));
     for (const auto &op : kWaveReductions) {
       if (op.graphics_name != nullptr) RunGraphicsCase(&vulkan, GraphicsSparseWaveReduction(op));
       RunCase(&vulkan, ComputeWave64Reduction(op));
