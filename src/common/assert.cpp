@@ -31,12 +31,14 @@ void SetDbgReportGame(std::string_view game) {
 	g_game_size.store(size, std::memory_order_release);
 }
 
+std::string_view DbgReportGame() {
+	return {g_game.data(), g_game_size.load(std::memory_order_acquire)};
+}
+
 [[noreturn]] static void DbgReport(const char* title, std::string_view text, const char* file,
                                    int line) {
-	const auto game_size = g_game_size.load(std::memory_order_acquire);
-	const auto game = game_size != 0
-	                      ? fmt::format("Game: {}\n", std::string_view(g_game.data(), game_size))
-	                      : std::string();
+	const auto name = DbgReportGame();
+	const auto game = name.empty() ? std::string() : fmt::format("Game: {}\n", name);
 	Log::WriteToConsoleAndLog(fmt::format("--- Build ---\n{}\n{}{}\n{} in {}:{}\n",
 	                                      KYTY_BUILD_LABEL, game, title, text, file, line));
 	Subsystems::EmergencyShutdownActive();

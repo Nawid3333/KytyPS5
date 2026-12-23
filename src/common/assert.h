@@ -13,6 +13,7 @@ namespace Common {
 [[noreturn]] void DbgNotImplementedHandler(char const* expr, char const* file, int line);
 
 void SetDbgReportGame(std::string_view game);
+[[nodiscard]] std::string_view DbgReportGame();
 
 } // namespace Common
 
