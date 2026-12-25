@@ -841,6 +841,27 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		prepared.shader_data[layout.MemorySizeDword() + index] =
 		    static_cast<uint32_t>(prepared.buffer_sources[index].size + buffer_offset);
 	}
+	const bool writes_volume = std::ranges::any_of(prepared.images, [](const TextureBinding& image) {
+		return image.image_id && image.desc.type == TextureCache::BindingType::Storage &&
+		       image.desc.info.IsVolume();
+	});
+	if (writes_volume) {
+		std::vector<ImageId>    read;
+		std::vector<ImageId>    written;
+		std::vector<GuestRange> ranges;
+		for (const auto& image: prepared.images) {
+			if (image.image_id) {
+				(image.desc.type == TextureCache::BindingType::Storage ? written : read)
+				    .push_back(image.image_id);
+			}
+		}
+		for (const auto& source: prepared.buffer_sources) {
+			if (source.address != 0 && source.size != 0) {
+				ranges.push_back({source.address, source.size});
+			}
+		}
+		m_context.GetTextureCache().LogVolumePass(program.shader_hash, read, written, ranges);
+	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0) {
 		prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt);
 	}

@@ -660,6 +660,10 @@ WriterScope::~WriterScope() {
 	g_scope = m_scope;
 }
 
+std::pair<const char*, uint64_t> WriterInScope() {
+	return {g_stage, g_hash};
+}
+
 uint32_t Recorder::Place(const UsedImage& image) {
 	const auto [place, added] =
 	    m_places.try_emplace(image.serial, static_cast<uint32_t>(m_use.images.size()));

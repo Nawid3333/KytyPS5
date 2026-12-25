@@ -28,6 +28,7 @@
 #include <cinttypes>
 #include <cstring>
 #include <fmt/format.h>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <span>
@@ -231,7 +232,19 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 }
 
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
+	std::string overlaps;
+	if (info.IsVolume()) {
+		ForEachImageInRegion(info.data.address, info.data.size, [&](ImageId, Image& image) {
+			if (overlaps.size() < 400) {
+				overlaps += fmt::format(
+				    ", over 0x{:010x}#{} {}x{}x{} gpu={} last_used=f{}", image.info.data.address,
+				    image.serial, image.info.extent.width, image.info.extent.height,
+				    image.info.extent.depth, image.IsGpuModified(), image.tick_accessed_last);
+			}
+		});
+	}
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
+	m_volumes.Created(m_slot_images[id], overlaps);
 	RegisterImage(id);
 	return id;
 }
@@ -307,7 +320,8 @@ void TextureCache::DeleteImage(ImageId id) {
 	}
 }
 
-void TextureCache::FreeImage(ImageId id) {
+void TextureCache::FreeImage(ImageId id, const char* reason) {
+	m_volumes.Freed(m_slot_images[id], reason);
 	m_slot_images[id].ClearGpuModified();
 	DeleteImage(id);
 }
@@ -601,6 +615,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		destination.MarkGpuModified();
 	}
 	destination.ClearBufferModified();
+	m_volumes.Written(destination, "copy of another image");
 	if (m_census.Recording()) {
 		m_census.NoteCopied(CensusImage(destination_id, destination),
 		                    CensusImage(source_id, source));
@@ -620,6 +635,7 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 		EXIT("TextureCache: invalid mip-copy ownership or sample count\n");
 	}
 	destination.CopyMip(source, mip, layer);
+	m_volumes.Written(destination, "copy of another image");
 	if (m_census.Recording()) {
 		m_census.NoteCopied(CensusImage(destination_id, destination),
 		                    CensusImage(source_id, source));
@@ -1069,6 +1085,9 @@ void TextureCache::InitializeImage(ImageId id) {
 		if (source == nullptr) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
+		m_volumes.Loaded(image, fmt::format("{}{}{}", image.IsBufferModified() ? "buffer" : "memory",
+		                                    image.IsMaybeCpuDirty() ? " (unchecked edge write)" : "",
+		                                    source->CpuAddress() != 0 ? " through a cached buffer" : ""));
 		UploadImage(image, *source, source_offset);
 		if (image.IsBufferModified() || image.IsGpuModified()) {
 			NoteCensusWrite(id, image.IsBufferModified() ? "buffer" : "memory");
@@ -1471,6 +1490,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		}
 		image.tick_accessed_last = m_gc_tick;
 		TouchImage(image);
+		if (view_mip < 0 && image.info.extent != desc.info.extent &&
+		    image.info.data.address == desc.info.data.address &&
+		    (desc.type == BindingType::Texture || desc.type == BindingType::Storage)) {
+			m_volumes.OtherExtent(image, static_cast<uint32_t>(desc.type), desc.info.extent,
+			                      "gets the larger");
+		}
 	}
 	MaterializeColorClear(result, desc, metadata_base_layer);
 	if (desc.type == BindingType::VideoOut &&
@@ -1550,6 +1575,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	}
 	switch (desc.type) {
 		case BindingType::Texture:
+			m_volumes.Sampled(image);
 			if (m_census.Recording()) {
 				m_census.NoteRead(CensusImage(id, image));
 			}
@@ -2216,7 +2242,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		if (owner == nullptr) {
 			continue;
 		}
-		FreeImage(id);
+		FreeImage(id, "unmapped");
 	}
 }
 
@@ -2225,6 +2251,10 @@ void TextureCache::RunGarbageCollector() {
 	const uint64_t   tick = m_gc_tick++;
 	if (auto use = m_census.EndFrame(tick); FrameCensus::IsCaptureFrame(tick)) {
 		CaptureFrameCensus(tick, std::move(use));
+	}
+	m_volumes.SetFrame(tick);
+	if (m_volumes.CheckDue()) {
+		CheckVolumeTexels(tick);
 	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
@@ -2269,7 +2299,7 @@ void TextureCache::RunGarbageCollector() {
 				continue;
 			}
 			--deletions;
-			FreeImage(id);
+			FreeImage(id, pressured ? "evicted under pressure" : "evicted");
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			if (m_total_used_memory < m_critical_gc_memory && aggressive) {
 				deletions >>= 2;
@@ -2311,9 +2341,115 @@ bool TextureCache::DownloadQueuedImages() {
 }
 
 void TextureCache::NoteCensusWrite(ImageId id, const char* operation) {
+	const std::string_view name = operation != nullptr ? operation : "";
+	if (name != "buffer" && name != "memory") {
+		m_volumes.Written(m_slot_images[id], name);
+	}
 	if (m_census.Recording()) {
 		m_census.NoteWritten(CensusImage(id, m_slot_images[id]), operation);
 	}
+}
+
+void TextureCache::LogVolumePass(uint64_t shader, std::span<const ImageId> read,
+                                 std::span<const ImageId> written,
+                                 std::span<const GuestRange> buffers) {
+	constexpr uint64_t MaxHashed = 1ull << 20u;
+	constexpr uint64_t MaxWords  = 16;
+	std::scoped_lock   lock {m_lock};
+	if (!m_volumes.TakePass()) {
+		return;
+	}
+	auto       line = fmt::format("pass {:016x}", shader);
+	const auto out  = std::back_inserter(line);
+	const auto list = [&](const char* name, std::span<const ImageId> ids) {
+		for (const auto id: ids) {
+			const auto& image = m_slot_images[id];
+			fmt::format_to(out, " {}=0x{:010x}#{} {}x{}x{}", name, image.info.data.address,
+			               image.serial, image.info.extent.width, image.info.extent.height,
+			               image.info.extent.depth);
+		}
+	};
+	list("writes", written);
+	list("reads", read);
+	for (const auto& buffer: buffers) {
+		if (buffer.Empty()) {
+			continue;
+		}
+		const auto           hashed = std::min(buffer.size, MaxHashed);
+		std::vector<uint8_t> bytes(hashed);
+		const bool mapped = LibKernel::Memory::TryReadBacking(buffer.address, bytes.data(), hashed);
+		fmt::format_to(out, " buffer=0x{:010x}+0x{:x} gpu={} cpu={} memory={:016x}", buffer.address,
+		               buffer.size, m_buffer_cache.IsRegionGpuModified(buffer.address, buffer.size),
+		               m_buffer_cache.IsRegionCpuModified(buffer.address, buffer.size),
+		               mapped ? XXH3_64bits(bytes.data(), bytes.size()) : 0);
+		ForEachImageInRegion(buffer.address, buffer.size, [&](ImageId, Image& image) {
+			if (image.IsGpuModified()) {
+				fmt::format_to(out, " UNDER 0x{:010x}#{} safe={}", image.info.data.address,
+				               image.serial, image.SafeToDownload());
+			}
+		});
+		if (mapped && buffer.size <= MaxWords * sizeof(uint32_t) * 4) {
+			std::array<uint32_t, MaxWords> words {};
+			std::memcpy(words.data(), bytes.data(), std::min<uint64_t>(hashed, sizeof(words)));
+			fmt::format_to(out, " words=");
+			for (uint64_t i = 0; i < std::min(MaxWords, hashed / sizeof(uint32_t)); i++) {
+				fmt::format_to(out, "{}{:x}", i != 0 ? "," : "", words[i]);
+			}
+		}
+	}
+	m_volumes.Line(line);
+}
+
+void TextureCache::CheckVolumeTexels(uint64_t frame) {
+	if (!m_scheduler.Active()) {
+		return;
+	}
+	std::vector<VolumeLog::Shot> shots;
+	std::vector<ImageId>         ids;
+	uint64_t                     bytes = 0;
+	m_slot_images.ForEach([&](ImageId id, const Image& image) {
+		VolumeLog::Shot shot;
+		if (!image.registered || image.depth_id ||
+		    bytes + VolumeLog::MaxImageBytes > VolumeLog::MaxCheckBytes ||
+		    !m_volumes.Wanted(image, shot)) {
+			return;
+		}
+		shot.offset = bytes;
+		bytes += Common::AlignUp(shot.size, 16);
+		shots.push_back(shot);
+		ids.push_back(id);
+	});
+	if (shots.empty()) {
+		return;
+	}
+	if (m_volume_buffer == nullptr) {
+		m_volume_buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download,
+		                                           0, vk::BufferUsageFlagBits::eTransferDst,
+		                                           VolumeLog::MaxCheckBytes);
+	}
+	m_volumes.Claim();
+	for (size_t i = 0; i < shots.size(); i++) {
+		vk::BufferImageCopy copy {};
+		copy.bufferOffset     = shots[i].offset;
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		copy.imageExtent      = shots[i].extent;
+		m_slot_images[ids[i]].Download({&copy, 1}, m_volume_buffer->Handle(), shots[i].offset,
+		                               shots[i].size);
+	}
+	vk::BufferMemoryBarrier barrier {};
+	barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+	barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.buffer              = m_volume_buffer->Handle();
+	barrier.size                = bytes;
+	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
+	                                               1, &barrier, 0, nullptr);
+	m_scheduler.DeferPriorityOperation([this, frame, bytes, shots = std::move(shots)]() mutable {
+		m_volume_buffer->Invalidate(0, m_volume_buffer->Size());
+		m_volumes.Submit(frame, std::move(shots), m_volume_buffer->Mapped().first(bytes));
+	});
 }
 
 void TextureCache::CaptureFrameCensus(uint64_t frame, FrameCensus::FrameUse use) {

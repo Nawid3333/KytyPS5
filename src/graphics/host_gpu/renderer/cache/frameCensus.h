@@ -36,7 +36,7 @@ inline constexpr uint32_t PictureMinSide   = 16;
 inline constexpr uint32_t RawMaxSide       = 64; // of a level whose texels are written out
 inline constexpr uint64_t FirstFrame       = 600;
 inline constexpr uint64_t FrameInterval    = 900;
-inline constexpr uint32_t MaxCaptures      = 24;
+inline constexpr uint32_t MaxCaptures      = 60;
 inline constexpr uint64_t MaxCaptureBytes  = 128ull << 20u;
 inline constexpr double   DarkFraction     = 0.05;
 inline constexpr double   BrightImageFloor = 0.02;
@@ -178,6 +178,9 @@ private:
 	uint64_t    m_hash;
 	uint64_t    m_scope;
 };
+
+// The stage and shader of that draw or dispatch; a null stage outside of one.
+[[nodiscard]] std::pair<const char*, uint64_t> WriterInScope();
 
 // Which images a frame reads and writes, and which of them a capture reads back.
 class Recorder {

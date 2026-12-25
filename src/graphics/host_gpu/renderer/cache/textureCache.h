@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/frameCensus.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/resolveStamp.h"
+#include "graphics/host_gpu/renderer/cache/volumeLog.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
@@ -100,6 +101,9 @@ public:
 	// The tick of the latest write-back pending over the range's pages, or 0 when none is.
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
 	void RunGarbageCollector();
+	// [LAB] What the pass being bound reads and writes, when it writes a 3D image after a pause.
+	void LogVolumePass(uint64_t shader, std::span<const ImageId> read, std::span<const ImageId> written,
+	                   std::span<const GuestRange> buffers);
 
 private:
 	struct MetaDataInfo {
@@ -221,7 +225,7 @@ private:
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id);
-	void                      FreeImage(ImageId id);
+	void                      FreeImage(ImageId id, const char* reason = "replaced");
 	void                      TouchImage(Image& image);
 	void                      TrackImage(ImageId id);
 	void                      UntrackImage(ImageId id);
@@ -272,6 +276,7 @@ private:
 	[[nodiscard]] bool DownloadQueuedImages();
 	void               NoteCensusWrite(ImageId id, const char* operation = nullptr);
 	void               CaptureFrameCensus(uint64_t frame, FrameCensus::FrameUse use);
+	void               CheckVolumeTexels(uint64_t frame);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -300,6 +305,8 @@ private:
 	FrameCensus::Recorder   m_census;
 	std::unique_ptr<Buffer> m_census_buffer;
 	FrameCensus::Analyst    m_census_analyst; // after the buffer it reads
+	std::unique_ptr<Buffer> m_volume_buffer;
+	VolumeLog               m_volumes;
 
 	friend struct TextureCacheTestAccess;
 	friend class BufferCache;
