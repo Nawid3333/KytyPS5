@@ -131,6 +131,7 @@ struct DecodedFunction {
 	bool                                        uses_red_zone {};
 	bool                                        has_indirect_branch {};
 	bool                                        requires_conservative_red_zone_tracking {};
+	bool                                        reaches_undecodable_bytes {};
 };
 
 enum class InstructionReplacement {
@@ -1106,6 +1107,7 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
 				visited.insert(address);
 				auto decoded = DecodeCodeInstruction(address, function_end);
 				if (decoded.instruction.length == 0) {
+					function.reaches_undecodable_bytes = true;
 					break;
 				}
 
@@ -2409,7 +2411,8 @@ struct CodeReferences {
 
 // Decodes the segment linearly from each function start.
 CodeReferences CollectCodeReferences(uintptr_t segment_start, uintptr_t segment_end,
-                                     std::span<const uintptr_t> function_starts) {
+                                     std::span<const uintptr_t> function_starts,
+                                     bool                       find_functions) {
 	CodeReferences references;
 	for (size_t index = 0; index <= function_starts.size(); ++index) {
 		uintptr_t       address = index == 0 ? segment_start : function_starts[index - 1];
@@ -2434,7 +2437,7 @@ CodeReferences CollectCodeReferences(uintptr_t segment_start, uintptr_t segment_
 				code_ended |= after_call;
 				continue;
 			}
-			if (code_ended) {
+			if (code_ended && find_functions) {
 				references.possible_entries.push_back(instruction_start);
 			}
 			code_ended = IsControlFlowTerminator(instruction);
@@ -2443,10 +2446,14 @@ CodeReferences CollectCodeReferences(uintptr_t segment_start, uintptr_t segment_
 			const auto& immediate = instruction.raw.imm[0];
 			const auto  target    = address + static_cast<uintptr_t>(immediate.value.s);
 			if (after_call && immediate.is_relative) {
-				references.call_targets.push_back(target);
+				if (find_functions) {
+					references.call_targets.push_back(target);
+				}
 			} else if (instruction.meta.category == ZYDIS_CATEGORY_COND_BR &&
 			           immediate.is_relative) {
-				references.conditional_branches.emplace_back(instruction_start, target);
+				if (find_functions) {
+					references.conditional_branches.emplace_back(instruction_start, target);
+				}
 			} else if (instruction.mnemonic == ZYDIS_MNEMONIC_LEA &&
 			           instruction.raw.modrm.mod == 0 && instruction.raw.modrm.rm == 5) {
 				references.taken_addresses.push_back(address + instruction.raw.disp.value);
@@ -2492,7 +2499,10 @@ std::vector<uintptr_t> FindUnlistedFunctions(const CodeReferences&      referenc
 		if (high - low > MaxFunctionSpan) {
 			continue;
 		}
-		++crossings[static_cast<size_t>(std::ranges::upper_bound(taken, low) - taken.begin())];
+		// The target of a backward branch is a loop head.
+		const auto first = target < source ? std::ranges::lower_bound(taken, low)
+		                                   : std::ranges::upper_bound(taken, low);
+		++crossings[static_cast<size_t>(first - taken.begin())];
 		--crossings[static_cast<size_t>(std::ranges::upper_bound(taken, high) - taken.begin())];
 	}
 	s64 crossed = 0;
@@ -2558,7 +2568,7 @@ GuestInstructionPatchResult PatchGuestInstructions(u64 segment_addr, u64 segment
 
 	// Addresses the module takes strictly inside a function: relocated pointers and RIP-relative
 	// LEA. A value from outside a function can only target one of its labels through these.
-	auto references = CollectCodeReferences(segment_addr, segment_end, starts);
+	auto references = CollectCodeReferences(segment_addr, segment_end, starts, protect_memory);
 	std::vector<uintptr_t> unlisted;
 	if (protect_memory) {
 		unlisted = FindUnlistedFunctions(references, starts, module->code_addresses);
@@ -2592,6 +2602,11 @@ GuestInstructionPatchResult PatchGuestInstructions(u64 segment_addr, u64 segment
 		const auto taken = std::ranges::upper_bound(taken_addresses, function_start);
 		auto function    = DecodeFunction(function_start, function_end, module->read_only_data,
 		                                  taken != taken_addresses.end() && *taken < function_end);
+		if (function.reaches_undecodable_bytes &&
+		    std::ranges::binary_search(unlisted, function_start)) {
+			// Data that assembly code keeps beside its instructions.
+			continue;
+		}
 		if (analyze_red_zone) {
 			AnalyzeFramePointerRedZone(function);
 			AnalyzeRedZoneLiveness(function);

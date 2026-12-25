@@ -353,7 +353,7 @@ void TestWindowsGuestRedZoneUnlistedFunctions() {
 	constexpr uint64_t CODE_SIZE = 0x4000;
 	constexpr uint64_t TRAMPOLINE_SIZE = 0x4000;
 	constexpr uint64_t LEAF_OFFSET = 0x100;
-	enum class Reference { None, Call, RelocatedPointer, Lea, UnalignedPointer, LabelBehindBranch };
+	enum class Reference { None, Call, RelocatedPointer, Lea, UnalignedPointer, LabelBehindBranch, LoopHead };
 	const auto mapping = Libs::LibKernel::Memory::AllocateProgramMemory(
 	    0x0000000902000000ull, CODE_SIZE + TRAMPOLINE_SIZE,
 	    Common::VirtualMemory::Mode::ExecuteReadWrite, "red_zone_unlisted_test");
@@ -370,7 +370,7 @@ void TestWindowsGuestRedZoneUnlistedFunctions() {
 	bool recognized = true;
 	bool preserved = true;
 	for (const auto reference: {Reference::None, Reference::Call, Reference::RelocatedPointer, Reference::Lea,
-	                            Reference::UnalignedPointer, Reference::LabelBehindBranch}) {
+	                            Reference::UnalignedPointer, Reference::LabelBehindBranch, Reference::LoopHead}) {
 		const uintptr_t leaf = mapping + LEAF_OFFSET + (reference == Reference::UnalignedPointer ? 8 : 0);
 		const auto function = reinterpret_cast<GuestFunction>(leaf);
 		const auto run_fault = [&] {
@@ -384,7 +384,8 @@ void TestWindowsGuestRedZoneUnlistedFunctions() {
 		Xbyak::Label target;
 		if (reference == Reference::Call) {
 			code.call(target);
-		} else if (reference == Reference::Lea || reference == Reference::LabelBehindBranch) {
+		} else if (reference == Reference::Lea || reference == Reference::LabelBehindBranch ||
+		           reference == Reference::LoopHead) {
 			code.lea(code.rax, code.ptr[code.rip + target]);
 		}
 		if (reference == Reference::LabelBehindBranch) {
@@ -399,6 +400,10 @@ void TestWindowsGuestRedZoneUnlistedFunctions() {
 		code.mov(code.rax, code.ptr[code.rdi]);
 		code.mov(code.rax, code.qword[code.rsp - 24]);
 		code.mov(code.rcx, SENTINEL);
+		if (reference == Reference::LoopHead) {
+			code.cmp(code.rdi, 0);
+			code.jz(target, Xbyak::CodeGenerator::T_NEAR);
+		}
 		code.cmp(code.rax, code.rcx);
 		code.sete(code.al);
 		code.movzx(code.eax, code.al);
