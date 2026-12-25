@@ -643,6 +643,15 @@ void BufferCache::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	}
 }
 
+void BufferCache::InvalidateForWriteBack(uint64_t vaddr, uint64_t size) {
+	const auto end = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+	for (auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE); page < end;
+	     page += TRACKER_PAGE_SIZE) {
+		m_memory_tracker.InvalidateRegion(page, TRACKER_PAGE_SIZE, [] {});
+	}
+	QueueBdaSync(vaddr, size);
+}
+
 void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
                                std::span<vk::BufferCopy> copies, uint64_t total_size) {
 	if (copies.empty()) {

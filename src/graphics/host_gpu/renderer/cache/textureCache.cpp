@@ -439,6 +439,16 @@ void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
 	}
 }
 
+void TextureCache::ResolveEdgeWrites(ImageId id, Image& image) {
+	if (image.IsMaybeCpuDirty()) {
+		TrackImage(id);
+	}
+	if (image.IsMaybeCpuDirty()) {
+		image.ResolveMaybeCpuHash(image.HashGuestEdges());
+	}
+	MarkDirtyIfEdgesModified(image);
+}
+
 void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	// Small tiled targets are written back too: games read GPU results such as reductions and
 	// simulation state from them on the CPU (PPSA04263 keeps the origin of its ocean wave grid
@@ -2049,6 +2059,9 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool evicted) {
 		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
+	if (evicted) {
+		m_buffer_cache.InvalidateForWriteBack(range.address, range.size);
+	}
 	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range, guest_waits] {
 		download.buffer->Invalidate(download.offset, range.size);
 		LibKernel::Memory::WriteBacking(range.address, download.mapped, range.size);
@@ -2270,15 +2283,13 @@ bool TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		if (owner == nullptr) {
 			continue;
 		}
+		bool saved = false;
 		if (m_scheduler.Active() && owner->registered && owner->IsGpuModified()) {
-			if (owner->IsMaybeCpuDirty()) {
-				TrackImage(id);
-				owner->ResolveMaybeCpuHash(owner->HashGuestEdges());
-			}
-			MarkDirtyIfEdgesModified(*owner);
-			write_back |= DownloadImageMemory(id);
+			ResolveEdgeWrites(id, *owner);
+			saved = DownloadImageMemory(id);
+			write_back |= saved;
 		}
-		FreeImage(id, write_back ? "unmapped, GPU data saved" : "unmapped");
+		FreeImage(id, saved ? "unmapped, GPU data saved" : "unmapped");
 	}
 	return write_back;
 }
@@ -2330,13 +2341,16 @@ void TextureCache::RunGarbageCollector() {
 				continue;
 			}
 			// An edge write means the guest reused the memory: free the image without download.
-			MarkDirtyIfEdgesModified(*owner);
+			const bool written_beside = owner->IsGpuModified() && owner->IsMaybeCpuDirty();
+			ResolveEdgeWrites(id, *owner);
 			if (owner->SafeToDownload() &&
 			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id, true))) {
 				continue;
 			}
 			--deletions;
-			FreeImage(id, pressured ? "evicted under pressure" : "evicted");
+			FreeImage(id, written_beside ? "evicted, CPU wrote beside it"
+			              : pressured   ? "evicted under pressure"
+			                            : "evicted");
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			if (m_total_used_memory < m_critical_gc_memory && aggressive) {
 				deletions >>= 2;

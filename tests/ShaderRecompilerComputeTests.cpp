@@ -16798,7 +16798,7 @@ public:
       Require(name, "same draw", find(BindingType::Texture, reduced) == restored,
               "a smaller texture replaced an image of the same draw");
       shared.binding.is_bound = false;
-      shared.MarkGpuModified();
+      shared.MarkGpuModified(1u);
       shared.MarkMaybeCpuDirty();
       Require(name, "possible guest write",
               find(BindingType::Texture, reduced) == restored && holds(restored, large),

@@ -87,7 +87,9 @@ void VolumeLog::Sampled(const Image& image) {
 }
 
 void VolumeLog::Freed(const Image& image, std::string_view reason) {
-	if (!image.info.IsVolume()) {
+	// Of the other images only those whose GPU texels leave the cache: they are few.
+	const bool leaves = reason.starts_with("evicted") || reason.starts_with("unmapped");
+	if (!image.info.IsVolume() && !(leaves && image.IsGpuModified())) {
 		return;
 	}
 	const auto state = m_states.find(image.serial);

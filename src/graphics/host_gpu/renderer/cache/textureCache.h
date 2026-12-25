@@ -234,6 +234,7 @@ private:
 	// Marks the image CPU dirty if the guest wrote to its untracked head or tail page.
 	void                      MarkDirtyIfEdgesModified(Image& image);
 	void                      MarkAsMaybeDirty(ImageId id, Image& image);
+	void                      ResolveEdgeWrites(ImageId id, Image& image);
 	void                      TrackImageDownload(ImageId id, Image& image);
 	[[nodiscard]] static bool SameBacking(const ImageInfo& cached, const ImageInfo& requested,
 	                                      bool exact_format);
