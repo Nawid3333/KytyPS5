@@ -695,6 +695,7 @@ ReportUnhandledHostException(const Common::HostException::ExceptionInfo& excepti
 	    Common::HostException::FindHostModule(info->exception_address, module)) {
 		fmt::format_to(out, "pc: {}+0x{:x}\n", module.name, info->exception_address - module.base);
 	}
+	fmt::format_to(out, "{}", DescribeGuestFunction(info->exception_address));
 	if (IsReadableRange(info->exception_address - 48, 96)) {
 		const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 48);
 		fmt::format_to(out, "code (pc-48 .. pc+48, fault at byte 48):");
@@ -1789,14 +1790,14 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			if (protect_memory_faults) {
 				LOGF("Windows guest red-zone patching: %s, functions=%" PRIu64 ", red_zone=%" PRIu64
 				     ", memory=%" PRIu64 ", patched=%" PRIu64 ", short=%" PRIu64 ", stack=%" PRIu64
-				     ", control=%" PRIu64 ", unrelocatable=%" PRIu64 "\n",
+				     ", control=%" PRIu64 ", unrelocatable=%" PRIu64 ", unlisted=%" PRIu64 "\n",
 				     module_name.c_str(),
 				     result.function_count, result.red_zone_function_count,
 				     result.memory_instruction_count, result.patched_memory_instruction_count,
 				     result.short_memory_instruction_count,
 				     result.stack_dependent_memory_instruction_count,
 				     result.control_flow_memory_instruction_count,
-				     result.unrelocatable_memory_instruction_count);
+				     result.unrelocatable_memory_instruction_count, result.unlisted_function_count);
 			}
 		}
 		if (totals.rdtsc.found != 0) {

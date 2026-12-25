@@ -44,6 +44,13 @@ constexpr size_t NearJumpSize = 5;
 
 using ReadOnlyRange = std::pair<uintptr_t, uintptr_t>;
 
+struct PatchedFunction {
+	bool listed        = false;
+	bool uses_red_zone = false;
+	u64  found         = 0;
+	u64  patched       = 0;
+};
+
 struct PatchModule {
 	std::mutex                 mutex {};
 	u8*                        start = nullptr;
@@ -51,6 +58,7 @@ struct PatchModule {
 	std::set<u8*>              patched;
 	std::vector<ReadOnlyRange> read_only_data;
 	std::vector<uintptr_t>     code_addresses;
+	std::map<uintptr_t, PatchedFunction> functions;
 	Xbyak::CodeGenerator patch_gen;
 	Xbyak::CodeGenerator trampoline_gen;
 	bool                 trampoline_exhaustion_reported = false;
@@ -2392,28 +2400,110 @@ void RelocateGuestInstructions(PatchModule* module, const DecodedFunction& funct
 	}
 }
 
-// Targets of RIP-relative LEA in the segment, decoded linearly from each function start.
-void CollectRipRelativeAddresses(uintptr_t segment_start, uintptr_t segment_end,
-                                 std::span<const uintptr_t> function_starts,
-                                 std::vector<uintptr_t>*    addresses) {
+struct CodeReferences {
+	std::vector<uintptr_t>                       call_targets;
+	std::vector<uintptr_t>                       taken_addresses;
+	std::vector<std::pair<uintptr_t, uintptr_t>> conditional_branches;
+	std::vector<uintptr_t>                       possible_entries;
+};
+
+// Decodes the segment linearly from each function start.
+CodeReferences CollectCodeReferences(uintptr_t segment_start, uintptr_t segment_end,
+                                     std::span<const uintptr_t> function_starts) {
+	CodeReferences references;
 	for (size_t index = 0; index <= function_starts.size(); ++index) {
 		uintptr_t       address = index == 0 ? segment_start : function_starts[index - 1];
 		const uintptr_t end = index < function_starts.size() ? function_starts[index] : segment_end;
+		bool            code_ended = true;
+		bool            after_call = false;
 		while (address < end) {
 			ZydisDecodedInstruction instruction {};
 			if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&GetDecoder(), nullptr,
 			                                                reinterpret_cast<void*>(address),
 			                                                end - address, &instruction))) {
 				++address;
+				code_ended = false;
+				after_call = false;
 				continue;
 			}
+			const uintptr_t instruction_start = address;
 			address += instruction.length;
-			if (instruction.mnemonic == ZYDIS_MNEMONIC_LEA && instruction.raw.modrm.mod == 0 &&
-			    instruction.raw.modrm.rm == 5) {
-				addresses->push_back(address + instruction.raw.disp.value);
+			if (instruction.mnemonic == ZYDIS_MNEMONIC_INT3 ||
+			    instruction.mnemonic == ZYDIS_MNEMONIC_NOP) {
+				// A call that never returns ends its function without a terminator.
+				code_ended |= after_call;
+				continue;
+			}
+			if (code_ended) {
+				references.possible_entries.push_back(instruction_start);
+			}
+			code_ended = IsControlFlowTerminator(instruction);
+			after_call = instruction.meta.category == ZYDIS_CATEGORY_CALL;
+
+			const auto& immediate = instruction.raw.imm[0];
+			const auto  target    = address + static_cast<uintptr_t>(immediate.value.s);
+			if (after_call && immediate.is_relative) {
+				references.call_targets.push_back(target);
+			} else if (instruction.meta.category == ZYDIS_CATEGORY_COND_BR &&
+			           immediate.is_relative) {
+				references.conditional_branches.emplace_back(instruction_start, target);
+			} else if (instruction.mnemonic == ZYDIS_MNEMONIC_LEA &&
+			           instruction.raw.modrm.mod == 0 && instruction.raw.modrm.rm == 5) {
+				references.taken_addresses.push_back(address + instruction.raw.disp.value);
 			}
 		}
 	}
+	return references;
+}
+
+// Unwind tables may omit functions, leaf functions among them. A direct call names one; an
+// address taken in code or data may also be a label, so it needs more proof.
+std::vector<uintptr_t> FindUnlistedFunctions(const CodeReferences&      references,
+                                             std::span<const uintptr_t> function_starts,
+                                             std::span<const uintptr_t> code_addresses) {
+	constexpr uintptr_t FunctionAlignment = 16;
+	constexpr uintptr_t MaxFunctionSpan   = 1024 * 1024;
+
+	const auto sort_unique = [](std::vector<uintptr_t>& addresses) {
+		std::ranges::sort(addresses);
+		addresses.erase(std::ranges::unique(addresses).begin(), addresses.end());
+	};
+	const auto is_known_or_no_entry = [&](uintptr_t address) {
+		return std::ranges::binary_search(function_starts, address) ||
+		       !std::ranges::binary_search(references.possible_entries, address);
+	};
+
+	std::vector<uintptr_t> functions = references.call_targets;
+	sort_unique(functions);
+	std::erase_if(functions, is_known_or_no_entry);
+
+	std::vector<uintptr_t> taken = references.taken_addresses;
+	taken.insert(taken.end(), code_addresses.begin(), code_addresses.end());
+	sort_unique(taken);
+	std::erase_if(taken, [&](uintptr_t address) {
+		return address % FunctionAlignment != 0 || is_known_or_no_entry(address);
+	});
+
+	// A conditional branch stays in its function, except to a split-off cold part far away.
+	std::vector<s64> crossings(taken.size() + 1);
+	for (const auto& [source, target]: references.conditional_branches) {
+		const auto low  = std::min(source, target);
+		const auto high = std::max(source, target);
+		if (high - low > MaxFunctionSpan) {
+			continue;
+		}
+		++crossings[static_cast<size_t>(std::ranges::upper_bound(taken, low) - taken.begin())];
+		--crossings[static_cast<size_t>(std::ranges::upper_bound(taken, high) - taken.begin())];
+	}
+	s64 crossed = 0;
+	for (size_t index = 0; index < taken.size(); ++index) {
+		crossed += crossings[index];
+		if (crossed == 0) {
+			functions.push_back(taken[index]);
+		}
+	}
+	sort_unique(functions);
+	return functions;
 }
 } // namespace
 
@@ -2468,8 +2558,17 @@ GuestInstructionPatchResult PatchGuestInstructions(u64 segment_addr, u64 segment
 
 	// Addresses the module takes strictly inside a function: relocated pointers and RIP-relative
 	// LEA. A value from outside a function can only target one of its labels through these.
-	std::vector<uintptr_t> taken_addresses = module->code_addresses;
-	CollectRipRelativeAddresses(segment_addr, segment_end, starts, &taken_addresses);
+	auto references = CollectCodeReferences(segment_addr, segment_end, starts);
+	std::vector<uintptr_t> unlisted;
+	if (protect_memory) {
+		unlisted = FindUnlistedFunctions(references, starts, module->code_addresses);
+		result.unlisted_function_count = unlisted.size();
+		starts.insert(starts.end(), unlisted.begin(), unlisted.end());
+		std::ranges::sort(starts);
+	}
+	std::vector<uintptr_t> taken_addresses = std::move(references.taken_addresses);
+	taken_addresses.insert(taken_addresses.end(), module->code_addresses.begin(),
+	                       module->code_addresses.end());
 	std::erase_if(taken_addresses, [&](uintptr_t address) {
 		return address < segment_addr || address >= segment_end ||
 		       std::ranges::binary_search(starts, address);
@@ -2500,6 +2599,8 @@ GuestInstructionPatchResult PatchGuestInstructions(u64 segment_addr, u64 segment
 		result.instruction_count += function.instructions.size();
 
 		std::map<uintptr_t, InstructionRewrite> rewrite_sites;
+		const u64 found_before   = result.memory_instruction_count;
+		const u64 patched_before = result.patched_memory_instruction_count;
 
 		if (function.uses_red_zone) {
 			++result.red_zone_function_count;
@@ -2517,6 +2618,13 @@ GuestInstructionPatchResult PatchGuestInstructions(u64 segment_addr, u64 segment
 		if (!rewrite_sites.empty()) {
 			RelocateGuestInstructions(module, function, rewrite_sites, result, tsc_multiplier);
 			TrapUnrelocatedInstructions(*module, function, rewrite_sites, result);
+		}
+		if (protect_memory) {
+			module->functions[function_start] = {
+			    .listed = !std::ranges::binary_search(unlisted, function_start),
+			    .uses_red_zone = function.uses_red_zone,
+			    .found         = result.memory_instruction_count - found_before,
+			    .patched       = result.patched_memory_instruction_count - patched_before};
 		}
 	}
 	const auto trampoline_addr =
@@ -2738,6 +2846,26 @@ void RegisterGuestInstructionPatchCodeAddresses(void*                     module
 			module->second.code_addresses.push_back(address);
 		}
 	}
+}
+
+std::string DescribeGuestFunction(uint64_t address) {
+	auto* module = GetContainingModule(reinterpret_cast<void*>(address));
+	if (module == nullptr) {
+		return {};
+	}
+	auto next = module->functions.upper_bound(address);
+	if (next == module->functions.begin()) {
+		return "guest function: none known before pc\n";
+	}
+	const auto& [start, function] = *std::prev(next);
+	return fmt::format("guest function: +0x{:x} (pc +0x{:x} into it, next known function {}), {}, red zone "
+	                   "{}, protected {} of {} memory accesses\n",
+	                   start - reinterpret_cast<uintptr_t>(module->start), address - start,
+	                   next == module->functions.end()
+	                       ? std::string("none")
+	                       : fmt::format("+0x{:x}", next->first - reinterpret_cast<uintptr_t>(module->start)),
+	                   function.listed ? "listed" : "unlisted", function.uses_red_zone ? "used" : "not seen",
+	                   function.patched, function.found);
 }
 
 void UnregisterGuestInstructionPatchModule(void* module_ptr) {

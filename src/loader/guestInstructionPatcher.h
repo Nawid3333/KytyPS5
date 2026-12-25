@@ -7,6 +7,7 @@
 #include "common/common.h"
 
 #include <span>
+#include <string>
 #include <vector>
 
 namespace Loader {
@@ -38,6 +39,7 @@ struct InstructionPatchCounts {
 
 struct GuestInstructionPatchResult {
 	uint64_t               function_count                           = 0;
+	uint64_t               unlisted_function_count                  = 0;
 	uint64_t               instruction_count                        = 0;
 	uint64_t               red_zone_function_count                  = 0;
 	uint64_t               memory_instruction_count                 = 0;
@@ -74,6 +76,9 @@ GuestInstructionPatchResult PatchGuestInstructions(
     bool protect_memory, bool emulate_amd,
     GuestInstructionHostFeatures host_features  = GetGuestInstructionHostFeatures(),
     uint64_t                     tsc_multiplier = 0);
+
+// The guest function around an address and how its red zone was handled, for the fault report.
+std::string DescribeGuestFunction(uint64_t address);
 
 bool DecodeEhFrameFunctionStarts(uint64_t eh_frame_header_addr, uint64_t eh_frame_header_size,
                                  std::vector<uintptr_t>* function_starts);

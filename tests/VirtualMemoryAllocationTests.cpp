@@ -345,6 +345,100 @@ void TestWindowsGuestRedZoneStaticPatcher() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+// Unwind tables may omit leaf functions. They are still guest functions with a red zone when a
+// call, a relocated pointer or an address taken in code names them. A label is not.
+void TestWindowsGuestRedZoneUnlistedFunctions() {
+	const char* test = "WindowsGuestRedZoneUnlistedFunctions";
+	constexpr uint64_t SENTINEL = 0x1122334455667788ull;
+	constexpr uint64_t CODE_SIZE = 0x4000;
+	constexpr uint64_t TRAMPOLINE_SIZE = 0x4000;
+	constexpr uint64_t LEAF_OFFSET = 0x100;
+	enum class Reference { None, Call, RelocatedPointer, Lea, UnalignedPointer, LabelBehindBranch };
+	const auto mapping = Libs::LibKernel::Memory::AllocateProgramMemory(
+	    0x0000000902000000ull, CODE_SIZE + TRAMPOLINE_SIZE,
+	    Common::VirtualMemory::Mode::ExecuteReadWrite, "red_zone_unlisted_test");
+	Check(test, mapping != 0, "failed to allocate patch test code");
+
+	g_red_zone_fault_page = VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+	Check(test, g_red_zone_fault_page != nullptr, "failed to allocate fault page");
+	auto* handler = AddVectoredExceptionHandler(1, RedZoneFaultHandler);
+	Check(test, handler != nullptr, "failed to install test exception handler");
+
+	using GuestFunction = uint64_t(KYTY_SYSV_ABI*)(const uint64_t*);
+	const std::array<uintptr_t, 1> function_starts = {static_cast<uintptr_t>(mapping)};
+	bool reproduced = true;
+	bool recognized = true;
+	bool preserved = true;
+	for (const auto reference: {Reference::None, Reference::Call, Reference::RelocatedPointer, Reference::Lea,
+	                            Reference::UnalignedPointer, Reference::LabelBehindBranch}) {
+		const uintptr_t leaf = mapping + LEAF_OFFSET + (reference == Reference::UnalignedPointer ? 8 : 0);
+		const auto function = reinterpret_cast<GuestFunction>(leaf);
+		const auto run_fault = [&] {
+			DWORD old_protection = 0;
+			Check(test, VirtualProtect(g_red_zone_fault_page, 0x1000, PAGE_NOACCESS, &old_protection) != FALSE,
+			      "failed to reset fault page protection");
+			return function(static_cast<const uint64_t*>(g_red_zone_fault_page)) == 1;
+		};
+		std::memset(reinterpret_cast<void*>(mapping), 0xcc, CODE_SIZE);
+		Xbyak::CodeGenerator code(CODE_SIZE, reinterpret_cast<void*>(mapping));
+		Xbyak::Label target;
+		if (reference == Reference::Call) {
+			code.call(target);
+		} else if (reference == Reference::Lea || reference == Reference::LabelBehindBranch) {
+			code.lea(code.rax, code.ptr[code.rip + target]);
+		}
+		if (reference == Reference::LabelBehindBranch) {
+			code.test(code.edi, code.edi);
+			code.jz(target, Xbyak::CodeGenerator::T_NEAR);
+		}
+		code.ret();
+		code.setSize(leaf - mapping);
+		code.L(target);
+		code.mov(code.rax, SENTINEL);
+		code.mov(code.qword[code.rsp - 24], code.rax);
+		code.mov(code.rax, code.ptr[code.rdi]);
+		code.mov(code.rax, code.qword[code.rsp - 24]);
+		code.mov(code.rcx, SENTINEL);
+		code.cmp(code.rax, code.rcx);
+		code.sete(code.al);
+		code.movzx(code.eax, code.al);
+		code.ret();
+		Check(test, Xbyak::GetError() == 0, "failed to generate unlisted function fixture");
+		Check(test, Common::VirtualMemory::FlushInstructionCache(mapping, code.getSize()),
+		      "failed to flush generated test code");
+		reproduced &= !run_fault();
+		Loader::RegisterGuestInstructionPatchModule(
+		    reinterpret_cast<void*>(mapping), CODE_SIZE, reinterpret_cast<void*>(mapping + CODE_SIZE),
+		    TRAMPOLINE_SIZE);
+		if (reference == Reference::RelocatedPointer || reference == Reference::UnalignedPointer) {
+			const std::array<uint64_t, 1> relocated {leaf};
+			Loader::RegisterGuestInstructionPatchCodeAddresses(reinterpret_cast<void*>(mapping), relocated);
+		}
+		const auto result = Loader::PatchGuestInstructions(mapping, code.getSize(), function_starts, true, false);
+		const bool is_function = reference == Reference::Call || reference == Reference::RelocatedPointer ||
+		                         reference == Reference::Lea;
+		recognized &= result.unlisted_function_count == (is_function ? 1u : 0u);
+		const bool intact = run_fault();
+		// The label belongs to the listed function, which protects it as its own code.
+		preserved &= intact == (is_function || reference == Reference::LabelBehindBranch);
+		std::printf("[host]    unlisted function reference=%d unlisted=%llu patched=%llu preserved=%d\n",
+		            static_cast<int>(reference), static_cast<unsigned long long>(result.unlisted_function_count),
+		            static_cast<unsigned long long>(result.patched_memory_instruction_count), intact);
+	}
+
+	Loader::UnregisterGuestInstructionPatchModule(reinterpret_cast<void*>(mapping));
+	RemoveVectoredExceptionHandler(handler);
+	VirtualFree(g_red_zone_fault_page, 0, MEM_RELEASE);
+	g_red_zone_fault_page = nullptr;
+	const bool freed = Libs::LibKernel::Memory::FreeGuestMemory(mapping, CODE_SIZE + TRAMPOLINE_SIZE);
+
+	Check(test, reproduced, "test harness did not reproduce red-zone corruption");
+	Check(test, recognized, "the patcher missed an unlisted function or took a label for one");
+	Check(test, preserved, "a fault in an unlisted function corrupted its red zone");
+	Check(test, freed, "failed to free patch test code");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 // Frame-pointer functions can address red-zone slots through RBP (Tetris Effect Connected
 // spills a pointer to [rbp-0x38] below RSP and reloads it after a faulting store).
 void TestWindowsGuestFramePointerRedZoneStaticPatcher() {
@@ -443,6 +537,10 @@ void TestWindowsGuestFramePointerRedZoneStaticPatcher() {
 #else
 void TestWindowsGuestRedZoneStaticPatcher() {
 	std::printf("[host]    %-48s skipped\n", "WindowsGuestRedZoneStaticPatcher");
+}
+
+void TestWindowsGuestRedZoneUnlistedFunctions() {
+	std::printf("[host]    %-48s skipped\n", "WindowsGuestRedZoneUnlistedFunctions");
 }
 
 void TestWindowsGuestFramePointerRedZoneStaticPatcher() {
@@ -7305,6 +7403,7 @@ int main(int argc, char** argv) {
 	if (argc == 2 && std::strcmp(argv[1], "--red-zone-patcher-only") == 0) {
 		RunTest(TestWindowsGuestRedZoneStaticPatcher);
 		RunTest(TestWindowsGuestFramePointerRedZoneStaticPatcher);
+		RunTest(TestWindowsGuestRedZoneUnlistedFunctions);
 		return g_failed_tests == 0 ? 0 : 1;
 	}
 
@@ -7325,6 +7424,7 @@ int main(int argc, char** argv) {
 #endif
 	RunTest(TestWindowsGuestRedZoneStaticPatcher);
 	RunTest(TestWindowsGuestFramePointerRedZoneStaticPatcher);
+	RunTest(TestWindowsGuestRedZoneUnlistedFunctions);
 	RunTest(TestProsperoArgumentAndInfoSizeContracts);
 	RunTest(TestGuestAddressSpaceOwnsReservationsBeforeBacking);
 	RunTest(TestSparseBackingReadPreservesResidency);
