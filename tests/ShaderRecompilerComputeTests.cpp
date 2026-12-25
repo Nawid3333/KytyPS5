@@ -13151,6 +13151,100 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // The texels a shader wrote survive the eviction of their image.
+  void CheckEvictedImageReload() {
+    constexpr const char *name = "EvictedImageReload";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x10000;
+    constexpr u32 guest_texel = 0x11111111u;
+    constexpr u32 gpu_texel = 0x22222222u;
+    struct EvictionCase {
+      const char *label;
+      uint64_t offset;
+      uint64_t size;
+      bool cached_buffer;
+      bool written_beside;
+      uint64_t pressure;
+    };
+    constexpr std::array cases{
+        EvictionCase{"write-back", 0x4000, 0x1000, false, false, 0},
+        EvictionCase{"write-back under a buffer", 0x4000, 0x1000, true, false, 0},
+        EvictionCase{"guest write beside it", 0x4800, 0x100, false, true, UINT64_MAX},
+        EvictionCase{"guest write beside it, pressure", 0x4800, 0x100, false, true, 0}};
+    EnsureRuntimeContext();
+    uint32_t failures = 0;
+    for (const auto &test : cases) {
+      int64_t direct_offset = -1;
+      void *mapped = reinterpret_cast<void *>(base);
+      Require(name, "direct mapping",
+              Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                  0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000,
+                  0, &direct_offset) == 0 &&
+                  Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                                direct_offset, 0x10000) == 0 &&
+                  mapped == reinterpret_cast<void *>(base),
+              "eviction allocation failed");
+      std::ranges::fill(std::span(static_cast<u32 *>(mapped), allocation_size / sizeof(u32)),
+                        guest_texel);
+      {
+        RenderContext context(m_runtime_context);
+        HW::Context registers{};
+        HW::UserConfig user_config{};
+        HW::Shader shaders{};
+        auto &scheduler = context.GetCommandScheduler();
+        scheduler.Begin(registers, user_config, shaders);
+        context.MapMemory(base, allocation_size);
+        auto &textures = context.GetTextureCache();
+        if (test.cached_buffer) {
+          (void)context.GetBufferCache().ObtainBuffer(base, allocation_size, false);
+        }
+        const auto describe = [&] {
+          return MakeLinearDesc(base + test.offset, test.size, vk::Format::eR32Uint,
+                                Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+                                {static_cast<uint32_t>(test.size / sizeof(u32)), 1, 1}, 1, 4, 1);
+        };
+        auto desc = describe();
+        const auto id = textures.FindImage(desc);
+        (void)textures.FindTexture(id, desc);
+        Require(name, "upload", ReadCachedTexel(name, context, id) == std::vector<u32>{guest_texel},
+                "the image did not start with the guest's texels");
+        vk::ClearColorValue clear{};
+        clear.uint32[0] = gpu_texel;
+        TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), id,
+                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+                                           vk::ClearValue{clear});
+        if (test.written_beside) {
+          textures.InvalidateMemory(base + 0x4000, sizeof(u32));
+        }
+        TextureCacheTestAccess::ConfigureGarbageCollection(textures, std::array{id}, 81,
+                                                           test.pressure);
+        textures.RunGarbageCollector();
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        const bool evicted = !TextureCacheTestAccess::Contains(textures, id);
+        auto again = describe();
+        const auto reloaded = textures.FindImage(again);
+        (void)textures.FindTexture(reloaded, again);
+        const auto texel = ReadCachedTexel(name, context, reloaded).front();
+        u32 memory = 0;
+        std::memcpy(&memory, reinterpret_cast<const void *>(base + test.offset), sizeof(memory));
+        std::printf("[gpu]     %-32s %s: evicted=%d memory=%08x texel=%08x\n", name, test.label,
+                    evicted, memory, texel);
+        failures += texel != gpu_texel;
+        context.UnmapMemory(base, allocation_size);
+        scheduler.Finish();
+      }
+      Require(name, "release",
+              Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                  Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                                     allocation_size) == 0,
+              "eviction allocation release failed");
+    }
+    Require(name, "reloaded texels", failures == 0,
+            "an evicted image came back without the texels the GPU wrote");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // A sampled sRGB texture views as sRGB, or as UNorm when a paired sampler skips degamma; an
   // 8 sRGB texture views as sRGB only where the device filters R8_SRGB.
   void CheckSampledSrgbViews() {
@@ -59656,6 +59750,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--msaa-storage-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckMsaaStorageClear();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--image-evict-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckEvictedImageReload();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--image-edge-only") == 0) {
