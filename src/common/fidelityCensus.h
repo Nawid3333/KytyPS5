@@ -30,6 +30,16 @@ enum class Path : uint8_t {
 	PssrLinear,
 	DppQuadRead,
 	LodStatsPlaceholder,
+	LateZStorage,
+	MeshRestartIgnored,
+	StructOffsetPastStride,
+	HtileFillNotClear,
+	HtilePartFill,
+	HtileTileWrites,
+	HtileRead,
+	HtileCopiedOver,
+	HtileSetBeforeDepth,
+	Wave32LaneHalf, // a wave32 graphics program that asks which lane it is on; 64-lane hosts need #2734
 	Count
 };
 

@@ -1,3 +1,5 @@
+#include "graphics/host_gpu/renderer/cache/frameCensus.h"
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 
 #include "graphics/host_gpu/renderer/deviceLossDiag.h"
@@ -7,6 +9,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/fidelityCensus.h"
+#include "common/shaderFinder.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -452,6 +455,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
                                                  uint32_t color_count, RenderDepthInfo& depth,
                                                  vk::ImageAspectFlags& feedback_aspects,
                                                  std::span<PreparedBindings* const> stages) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::RenderTargets);
 	EXIT_IF(colors == nullptr || color_count > RENDER_COLOR_ATTACHMENTS_MAX);
 	feedback_aspects = {};
 	auto&       cache = m_context.GetTextureCache();
@@ -1076,6 +1080,7 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
+	const SpeedLog::PhaseScope lab_phase(SpeedLog::Phase::Recording);
 	auto&      ucfg                     = buffer.GetUserConfig();
 	const bool primitive_restart_enable = state.primitive_restart_enable;
 	if (CopyDepthToColor(buffer, draw, emit, state)) {
@@ -1094,6 +1099,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			std::printf("Warning: primitive restart is not implemented for mesh shaders; "
 			            "continuing draw (primitive=%u indexed=%u)\n",
 			            static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed);
+		}
+		if (primitive_restart_enable && draw.indexed) {
+			const Common::FidelityCensus::Scope census(
+			    "MS", state.vertex_info[0].stage.module->info.shader_hash);
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::MeshRestartIgnored);
 		}
 		if (mesh.primitives_per_group == 0) {
 			EXIT("unsupported mesh draw: primitive=%u indexed=%u restart=%u\n",
@@ -1139,6 +1149,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		PrepareBindings(state.ps_input_info.stage, bindings.pixel);
 		descriptor_stages[stage_count++] = &bindings.pixel;
 	}
+	const FrameCensus::WriterScope census_writer(
+	    state.ps_active ? "PS" : "VS",
+	    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
+	                    : state.vertex_info[0].stage.module->info.shader_hash);
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, m_targets);
 	PreparedVertexBuffers vertex_bindings;
@@ -1241,6 +1255,12 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
 	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 
+	if (std::any_of(
+	        vertex_stages.begin(), vertex_stages.end(),
+	        [](const auto& stage) { return stage.stage.module->info.has_address_writes; }) ||
+	    (state.ps_active && state.ps_input_info.stage.module->info.has_address_writes)) {
+		m_context.GetBufferCache().SupersedeAllPublishes();
+	}
 	vk::PipelineStageFlags shader_write_stages = {};
 	for (const auto& stage: vertex_stages) {
 		if (HasShaderBufferWrites(stage.stage)) {
@@ -1249,6 +1269,20 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	if (state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage)) {
 		shader_write_stages |= vk::PipelineStageFlagBits::eFragmentShader;
+	}
+	if (state.ps_active && !state.ps_input_info.ps_early_z &&
+	    (state.ps_input_info.ps_z_order & 1u) != 0) {
+		const auto& ps_module = *state.ps_input_info.stage.module;
+		const bool  ps_storage_writes =
+		    HasShaderBufferWrites(state.ps_input_info.stage) ||
+		    std::ranges::any_of(ps_module.info.info.images, [](const auto& image) {
+			    return image.written &&
+			           image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
+		    });
+		if (ps_storage_writes) {
+			const Common::FidelityCensus::Scope census("PS", ps_module.info.shader_hash);
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::LateZStorage);
+		}
 	}
 	if (shader_write_stages) {
 		// As for dispatches, buffer writes wait for earlier accesses to the memory.
@@ -1273,7 +1307,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
         vk_buffer, diag_kind, vertex_stages.back().stage.module->info.shader_hash,
         state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0,
         m_context.GetCommandScheduler().CurrentTick());
-	if (mesh_active) {
+	const bool left_out = state.ps_active &&
+	                      Common::ShaderFinder::Get().LeavesOut(
+	                          true, state.ps_input_info.stage.module->info.shader_hash,
+	                          buffer.GetShaders().GetPs().ps_regs.data_addr);
+	if (left_out) {
+		// The draw's state stays recorded.
+	} else if (mesh_active) {
 		draw_mesh();
 	} else if (args_buffer.first == nullptr) {
 		EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
@@ -1286,7 +1326,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	DeviceLossDiag::End(vk_buffer, diag_id);
 	occlusion_queries.End(vk_buffer, occlusion_query);
-	for (uint32_t i = 1; i < layer_windows.size(); i++) {
+	for (uint32_t i = 1; i < layer_windows.size() && !left_out; i++) {
 		push_layer_base(i * mesh.layer_window);
 		buffer.BeginRendering(layer_windows[i]);
 		const int32_t window_query = occlusion_queries.Begin(vk_buffer);
@@ -1295,6 +1335,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
+	m_context.GetBufferCache().RecordPendingWrites(
+	    std::ranges::any_of(stages, [](const PreparedBindings* stage) {
+		    return stage->runtime->module->info.has_address_writes;
+	    }));
 
 	if (shader_write_stages) {
 		buffer.EndRendering();

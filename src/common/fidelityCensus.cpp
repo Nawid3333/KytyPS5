@@ -15,12 +15,15 @@ namespace Common::FidelityCensus {
 namespace {
 
 constexpr std::array<std::string_view, static_cast<size_t>(Path::Count)> NAMES {
-    "srgb-after-filter", "packed-unorm-sample", "cube-reconstructed",    "gather-single-mip",
-    "gather-row",        "compr-export",        "subword-store-cas",     "bvh-host-trace",
-    "native-min-max",    "border-table-black",  "lod-bias-clamped",      "minmax-dropped",
-    "rt-4444-as-5551",   "depth-bias-approx",   "blend-disabled",        "draw-dropped",
-    "rectlist-skipped",  "attachment-dropped",  "eqaa-as-msaa",          "indx-offset-dropped",
-    "pssr-linear",       "dpp-quad-read",       "lod-stats-placeholder",
+    "srgb-after-filter", "packed-unorm-sample",   "cube-reconstructed", "gather-single-mip",
+    "gather-row",        "compr-export",          "subword-store-cas",  "bvh-host-trace",
+    "native-min-max",    "border-table-black",    "lod-bias-clamped",   "minmax-dropped",
+    "rt-4444-as-5551",   "depth-bias-approx",     "blend-disabled",     "draw-dropped",
+    "rectlist-skipped",  "attachment-dropped",    "eqaa-as-msaa",       "indx-offset-dropped",
+    "pssr-linear",       "dpp-quad-read",         "lod-stats-placeholder", "late-z-storage",
+    "mesh-restart-ignored", "struct-offset-past-stride",
+    "htile-fill-not-clear", "htile-part-fill", "htile-tile-writes", "htile-read", "htile-copied-over",
+    "htile-set-before-depth", "wave32-lane-half",
 };
 
 thread_local std::string_view g_stage = "none";

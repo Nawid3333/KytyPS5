@@ -15,6 +15,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
@@ -27,11 +28,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <iterator>
 #include <magic_enum.hpp>
 #include <memory>
 #include <vector>
@@ -715,49 +718,63 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
 			return true;
 		}
+		const auto fault_start = std::chrono::steady_clock::now();
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+			const auto fault_time = std::chrono::steady_clock::now() - fault_start;
+			Libs::Graphics::SpeedLog::MemoryFault(
+			    info->access_violation_vaddr, access == GpuAccess::Write,
+			    static_cast<uint64_t>(std::chrono::nanoseconds(fault_time).count()));
 			return true;
 		}
 	}
-	// Report whatever guest context can be read safely before terminating: which guest thread
-	// faulted, the register file, the faulting code bytes and the top of its stack.
-	{
-		char thread_name[64] = "(host thread)";
-		if (auto self = Libs::LibKernel::PthreadSelfOrNull(); self != nullptr) {
-			if (Libs::LibKernel::PthreadGetname(self, thread_name) != 0) {
-				std::snprintf(thread_name, sizeof(thread_name), "(unnamed guest thread)");
-			}
+	ReportUnhandledHostException(exception_info);
+}
+
+[[noreturn]] void
+ReportUnhandledHostException(const Common::HostException::ExceptionInfo& exception_info) {
+	const auto* info            = &exception_info;
+	char        thread_name[64] = "(host thread)";
+	if (auto self = Libs::LibKernel::PthreadSelfOrNull(); self != nullptr) {
+		if (Libs::LibKernel::PthreadGetname(self, thread_name) != 0) {
+			std::snprintf(thread_name, sizeof(thread_name), "(unnamed guest thread)");
 		}
-		std::printf("--- Guest fault context ---\n");
-		std::printf("thread: %s\n", thread_name);
-		std::printf("rax=%016" PRIx64 " rbx=%016" PRIx64 " rcx=%016" PRIx64 " rdx=%016" PRIx64 "\n"
-		            "rsi=%016" PRIx64 " rdi=%016" PRIx64 " rbp=%016" PRIx64 " rsp=%016" PRIx64 "\n"
-		            "r8 =%016" PRIx64 " r9 =%016" PRIx64 " r10=%016" PRIx64 " r11=%016" PRIx64 "\n"
-		            "r12=%016" PRIx64 " r13=%016" PRIx64 " r14=%016" PRIx64 " r15=%016" PRIx64 "\n",
-		            info->rax, info->rbx, info->rcx, info->rdx, info->rsi, info->rdi, info->rbp,
-		            info->rsp, info->r8, info->r9, info->r10, info->r11, info->r12, info->r13,
-		            info->r14, info->r15);
-		if (IsReadableRange(info->exception_address - 48, 96)) {
-			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 48);
-			std::printf("code (pc-48 .. pc+48, fault at byte 48):");
-			for (int i = 0; i < 96; i++) {
-				std::printf("%s%02x", (i % 16 == 0) ? "\n " : " ", code[i]);
-			}
-			std::printf("\n");
-		}
-		if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
-			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
-			std::printf("stack:");
-			for (int i = 0; i < 32; i++) {
-				std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
-			}
-			std::printf("\n");
-		}
-		LabPrintVectorState(info->native_context);
-		LabPrintFaultMemory(*info);
-		std::fflush(stdout);
 	}
+	fmt::basic_memory_buffer<char, 2048> report;
+	const auto                           out = std::back_inserter(report);
+	fmt::format_to(out, "--- Guest fault context ---\nthread: {}\n", thread_name);
+	fmt::format_to(out,
+	               "rax={:016x} rbx={:016x} rcx={:016x} rdx={:016x}\n"
+	               "rsi={:016x} rdi={:016x} rbp={:016x} rsp={:016x}\n"
+	               "r8 ={:016x} r9 ={:016x} r10={:016x} r11={:016x}\n"
+	               "r12={:016x} r13={:016x} r14={:016x} r15={:016x}\n",
+	               info->rax, info->rbx, info->rcx, info->rdx, info->rsi, info->rdi, info->rbp,
+	               info->rsp, info->r8, info->r9, info->r10, info->r11, info->r12, info->r13,
+	               info->r14, info->r15);
+	if (Common::HostException::HostModule module;
+	    Common::HostException::FindHostModule(info->exception_address, module)) {
+		fmt::format_to(out, "pc: {}+0x{:x}\n", module.name, info->exception_address - module.base);
+	}
+	if (IsReadableRange(info->exception_address - 48, 96)) {
+		const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 48);
+		fmt::format_to(out, "code (pc-48 .. pc+48, fault at byte 48):");
+		for (int i = 0; i < 96; i++) {
+			fmt::format_to(out, "{}{:02x}", (i % 16 == 0) ? "\n " : " ", code[i]);
+		}
+		report.push_back('\n');
+	}
+	if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
+		const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
+		fmt::format_to(out, "stack:");
+		for (int i = 0; i < 32; i++) {
+			fmt::format_to(out, "{} {:016x}", (i % 4 == 0) ? "\n " : "", stack[i]);
+		}
+		report.push_back('\n');
+	}
+	Log::WriteToConsoleAndLog(std::string_view(report.data(), report.size()));
+	LabPrintVectorState(info->native_context);
+	LabPrintFaultMemory(*info);
+	std::fflush(stdout);
 	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
 	     " access=%u address=0x%016" PRIx64 "\n",
 	     static_cast<unsigned>(info->type), info->native_code, info->exception_address,
@@ -1282,7 +1299,6 @@ Program* RuntimeLinker::LoadProgram(const std::filesystem::path& elf_name) {
 
 	if (program->elf->IsValid()) {
 		LoadProgramToMemory(program);
-		ParseProgramDynamicInfo(program);
 		CreateSymbolDatabase(program);
 	} else {
 		EXIT("elf is not valid: %s\n", Common::PathToString(elf_name).c_str());
@@ -1743,6 +1759,12 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 				PatchGuestCode(segment_addr, segment_memory_size);
 				executable_segments.emplace_back(segment_addr, segment_file_size);
 			}
+			// Relocations may still write a RELRO segment, so only plain read-only loads qualify.
+			if (patch_guest_instructions && phdr[i].p_type == PT_LOAD &&
+			    (phdr[i].p_flags & (PF_R | PF_W)) == PF_R) {
+				RegisterGuestInstructionPatchReadOnlyData(
+				    reinterpret_cast<void*>(program->base_vaddr), segment_addr, phdr[i].p_memsz);
+			}
 
 			if (!skip_protect) {
 				Libs::LibKernel::Memory::SetProgramMemoryProtection(segment_addr,
@@ -1781,7 +1803,28 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 		}
 	}
 
+	// Relocations are needed by the instruction patcher, before they are applied.
+	ParseProgramDynamicInfo(program);
+
 	if (patch_guest_instructions) {
+		// Pointers into the module stored in its data, such as a table of label addresses.
+		std::vector<uint64_t> code_addresses;
+		const auto&           info = *program->dynamic_info;
+		for (uint64_t i = 0; i < info.rela_table_total_size / sizeof(Elf64_Rela); ++i) {
+			const auto& rela = info.rela_table[i];
+			if (rela.GetType() == R_X86_64_RELATIVE) {
+				code_addresses.push_back(program->base_vaddr + rela.r_addend);
+			} else if (rela.GetType() == R_X86_64_64 && info.symbol_table != nullptr &&
+			           rela.GetSymbol() < info.symbol_table_total_size / sizeof(Elf64_Sym)) {
+				const auto& symbol = info.symbol_table[rela.GetSymbol()];
+				if (symbol.st_value != 0) {
+					code_addresses.push_back(program->base_vaddr + symbol.st_value + rela.r_addend);
+				}
+			}
+		}
+		RegisterGuestInstructionPatchCodeAddresses(reinterpret_cast<void*>(program->base_vaddr),
+		                                           code_addresses);
+
 		std::vector<uintptr_t> function_starts;
 		const bool             have_function_starts =
 		    DecodeEhFrameFunctionStarts(eh_frame_header_addr, eh_frame_header_size,

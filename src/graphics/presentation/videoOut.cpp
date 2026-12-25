@@ -1,5 +1,7 @@
 #include "graphics/presentation/videoOut.h"
 
+#include "graphics/host_gpu/renderer/cache/speedLog.h"
+
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -903,6 +905,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	pending.push_back(r);
 	request_id = r.id;
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::FlipsRequested);
+	Graphics::SpeedLog::Flip();
 	Libs::HangReport::NoteFlip();
 
 	cfg.flip_status.flipPendingNum++;

@@ -8,6 +8,7 @@
 #include "common/smallVector.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
+#include "graphics/host_gpu/renderer/cache/frameCensus.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/resolveStamp.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <bitset>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <type_traits>
 #include <unordered_set>
@@ -82,6 +84,10 @@ public:
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
+	// The HTile range of a cached depth image that holds the address, or an empty range.
+	[[nodiscard]] GuestRange FindHtile(uint64_t address);
+	// A fill of HTile memory counts as a clear of every layer here, whatever its value and size.
+	void NoteHtileFill(uint64_t address, uint64_t size, uint32_t value);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
 	[[nodiscard]] bool ClearMeta(uint64_t address);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
@@ -100,7 +106,8 @@ private:
 		// PS5 DB_DEPTH_VIEW encodes 13-bit base and last array-slice indices.
 		std::bitset<8192> clear_mask;
 		// The depth image that last acquired this HTile range.
-		ImageId owner;
+		ImageId    owner;
+		GuestRange range;
 	};
 
 	struct OverlapResult {
@@ -263,6 +270,8 @@ private:
 
 	[[nodiscard]] bool DownloadImageMemory(ImageId id);
 	[[nodiscard]] bool DownloadQueuedImages();
+	void               NoteCensusWrite(ImageId id, const char* operation = nullptr);
+	void               CaptureFrameCensus(uint64_t frame, FrameCensus::FrameUse use);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -287,6 +296,10 @@ private:
 	bool     m_readback_linear_images  = false;
 	bool     m_readback_tiled_images   = false;
 	bool     m_readback_storage_images = false;
+
+	FrameCensus::Recorder   m_census;
+	std::unique_ptr<Buffer> m_census_buffer;
+	FrameCensus::Analyst    m_census_analyst; // after the buffer it reads
 
 	friend struct TextureCacheTestAccess;
 	friend class BufferCache;

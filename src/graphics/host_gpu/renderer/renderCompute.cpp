@@ -1,8 +1,11 @@
 #include "graphics/host_gpu/renderer/deviceLossDiag.h"
+#include "graphics/host_gpu/renderer/cache/frameCensus.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/fidelityCensus.h"
+#include "common/shaderFinder.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -136,6 +139,32 @@ bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t grou
 	resolved_clear      = fill.value;
 	resolved_size       = size;
 	return true;
+}
+
+// Depth metadata is only a clear flag here: names the shaders whose use of it needs the real words.
+static void NoteHtileUse(const ShaderComputeInputInfo& input, TextureCache& cache) {
+	const auto&                         program   = input.stage.module->info;
+	const auto&                         resources = *input.stage.resources;
+	const Common::FidelityCensus::Scope census("CS", program.shader_hash);
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+		const auto address    = descriptor.Base48();
+		if (!cache.FindHtile(address).Valid()) {
+			continue;
+		}
+		if (program.info.buffers[i].read) {
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::HtileRead);
+		}
+		if (!program.info.buffers[i].written) {
+			continue;
+		}
+		const auto& fill = resources.uniform_fill;
+		if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Buffer && fill.resource == i) {
+			cache.NoteHtileFill(address, descriptor.GetSize(), fill.value);
+		} else {
+			Common::FidelityCensus::Note(Common::FidelityCensus::Path::HtileTileWrites);
+		}
+	}
 }
 
 bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
@@ -353,6 +382,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	const FrameCensus::WriterScope census_writer("CS", input_info.stage.module->info.shader_hash);
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -361,6 +391,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
+	NoteHtileUse(input_info, m_context.GetTextureCache());
 	if (resources.specialization_reads.empty() &&
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
@@ -400,6 +431,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto vk_buffer = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
+	if (program.has_address_writes) {
+		m_context.GetBufferCache().SupersedeAllPublishes();
+	}
 	if (HasStorageWrites(input_info, bindings)) {
 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 		// while allowing the queue to execute asynchronously.
@@ -475,8 +509,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto diag_id = DeviceLossDiag::Begin(vk_buffer, DeviceLossDiag::Kind::Dispatch,
 	                                           program.shader_hash, sh_ctx.GetCs().cs_regs.data_addr,
 	                                           m_context.GetCommandScheduler().CurrentTick());
-	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
-	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
+	const bool left_out = Common::ShaderFinder::Get().LeavesOut(
+	    false, program.shader_hash, sh_ctx.GetCs().cs_regs.data_addr);
+	if (left_out) {
+		// The dispatch's state stays recorded.
+	} else if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
+		    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 		// A single guest wave per group can run in launch order without a device-wide
 		// spinlock. Keep the guest workgroup IDs when splitting the dispatch.
 		for (uint32_t z = 0; z < thread_group_z; ++z) {
@@ -494,6 +532,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	DeviceLossDiag::End(vk_buffer, diag_id);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	m_context.GetBufferCache().RecordPendingWrites(program.has_address_writes);
 
 	// The removed host fence also ordered read-only dispatches before later writers.
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
@@ -521,6 +560,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	const FrameCensus::WriterScope census_writer("CS", input_info.stage.module->info.shader_hash);
+	NoteHtileUse(input_info, m_context.GetTextureCache());
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
@@ -546,6 +587,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	const auto vk_buffer = buffer.Handle();
+	if (program.has_address_writes) {
+		m_context.GetBufferCache().SupersedeAllPublishes();
+	}
 	if (HasStorageWrites(input_info, bindings)) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
@@ -553,9 +597,13 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	const auto diag_id = DeviceLossDiag::Begin(vk_buffer, DeviceLossDiag::Kind::DispatchIndirect,
 	                                           program.shader_hash, cs_regs.cs_regs.data_addr,
 	                                           m_context.GetCommandScheduler().CurrentTick());
-	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	if (!Common::ShaderFinder::Get().LeavesOut(false, program.shader_hash,
+	                                           cs_regs.cs_regs.data_addr)) {
+		vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	}
 	DeviceLossDiag::End(vk_buffer, diag_id);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	m_context.GetBufferCache().RecordPendingWrites(program.has_address_writes);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
 }
