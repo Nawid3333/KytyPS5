@@ -267,6 +267,7 @@ template <typename F> void Visit(F& f, const std::string& n, Spec& v) {
 template <typename F> void Visit(F& f, const std::string& n, Profile& v) {
 	LAB_FIELD(maintenance8);
 	LAB_FIELD(native_float_min_max);
+	LAB_FIELD(fence_joins_workgroup);
 	LAB_FIELD(device_clock_period_ps);
 	LAB_FIELD(robust_buffer_access);
 	LAB_FIELD(r8_srgb_views);

@@ -113,6 +113,7 @@ struct EmitterState {
 	std::array<uint32_t, IR::NumTessellationAttributes> tess_variables {};
 	uint32_t                                         tess_inner_variable = 0;
 
+	std::unordered_set<const IR::Inst*>              shared_order_fences;
 	uint32_t                                         lane_count              = 1;
 	bool                                             host_subgroup_32        = false;
 	uint32_t                                         lane_half               = 0;
@@ -487,6 +488,7 @@ spv::Op SpirvAtomicOpcode(IR::ValueOpcode opcode);
 uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t pointer,
                              uint32_t scope);
 
+void EmitMemoryBarrier(EmitterState& state, spv::Scope scope, uint32_t semantics);
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
 
 uint32_t EmitFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_t source,
