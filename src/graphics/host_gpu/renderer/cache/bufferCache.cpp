@@ -821,6 +821,7 @@ void BufferCache::FillClearedImage(uint64_t vaddr, uint64_t size, uint32_t value
 	}
 	WaitWriteBacks(vaddr, size);
 	InvalidateMemory(vaddr, size);
+	m_scheduler.Context().GetImageHeap().InvalidateMemory(vaddr, size);
 	// The backing write keeps the image's pages watched, so the image stays valid.
 	std::array<uint32_t, CACHING_PAGESIZE / sizeof(uint32_t)> block;
 	block.fill(value);
