@@ -763,7 +763,15 @@ void EmitSharedOrderFence(EmitterState& state) {
 		state.builder.AddFunction(spv::OpMemoryBarrier, wave, semantics);
 		return;
 	}
-	state.builder.AddFunction(spv::OpControlBarrier, wave, wave, semantics);
+	// LAB: a group of one wave waits at workgroup scope; NVIDIA drivers were seen to keep a lane's
+	// shared writes from the others of its subgroup behind a subgroup barrier.
+	const auto& threads = ShaderWorkgroupInput(state.program.stage, state.input_info)->threads_num;
+	const auto  lanes   = uint64_t {std::max(threads[0], 1u)} * std::max(threads[1], 1u) *
+	                   std::max(threads[2], 1u);
+	const auto  scope   = lanes <= state.program.wave_size
+	                          ? ConstantU32(state, spv::ScopeWorkgroup)
+	                          : wave;
+	state.builder.AddFunction(spv::OpControlBarrier, scope, scope, semantics);
 }
 
 void EmitDataCacheInvalidate(EmitterState& state) {

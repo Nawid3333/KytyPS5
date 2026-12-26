@@ -2185,13 +2185,16 @@ void TestSharedAccessesKeepWaveOrder() {
       {{}, {.fence_joins_workgroup = true}}};
   auto options = MakeCompileOptions(ShaderType::Compute);
   ShaderComputeInputInfo compute{};
-  compute.threads_num[0] = 64;
   compute.threads_num[1] = compute.threads_num[2] = compute.thread_ids_num = 1;
   compute.wave_size = options.wave_size = 64;
   compute.lds_size_dwords = 16;
   options.input_info.compute = &compute;
+  for (const uint32_t waves : {1u, 2u})
   for (const auto &profile : profiles) {
+    compute.threads_num[0] = 64 * waves;
     options.profile = &profile;
+    const auto scope = waves == 1 && !profile.fence_joins_workgroup ? spv::ScopeWorkgroup
+                                                                    : spv::ScopeSubgroup;
     const auto fence = profile.fence_joins_workgroup ? spv::OpMemoryBarrier : spv::OpControlBarrier;
     for (const uint32_t host : {32u, 64u}) {
       compute.host_subgroup_size = host;
@@ -2211,7 +2214,7 @@ void TestSharedAccessesKeepWaveOrder() {
             const auto *inst = &spirv[i];
             if ((inst[0] & 0xffffu) == spv::OpConstant) constants[inst[2]] = inst[3];
             fences += (inst[0] & 0xffffu) == static_cast<uint32_t>(fence) &&
-                      constants.at(inst[1]) == spv::ScopeSubgroup &&
+                      constants.at(inst[1]) == static_cast<uint32_t>(scope) &&
                       constants.at(inst[(inst[0] >> 16u) - 1u]) ==
                           (spv::MemorySemanticsAcquireReleaseMask | memory);
           }
