@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <string>
 #include <string_view>
@@ -397,9 +398,77 @@ static void TestDetails() {
 	Check(third.level == 3 && third.extent == vk::Extent3D {5, 1, 1} && third.size == 20, "a mip has its own extent and size");
 }
 
+static void TestSamples() {
+	FrameCensus::Recorder recorder;
+	auto                  screen = MakeImage(0, 1, 3840, 2160);
+	screen.format                = vk::Format::eR16G16B16A16Sfloat;
+	auto history                 = MakeImage(1, 2, 7, 361);
+	auto texture                 = MakeImage(2, 3, 8, 8);
+	auto use                     = Written({screen, history, texture});
+	use.images[1].writes.clear();
+	use.images[1].kept = true;
+	use.images[2].writes.clear();
+	const auto plan = recorder.Plan(0, use, 1 << 24);
+	Check(plan.shots.size() == 2 && plan.shots[0].step == 12 && plan.shots[0].Rows() == 180 && plan.shots[0].size == uint64_t {3840} * 180 * 8,
+	      "a large image is read back in every 12th row");
+	Check(plan.shots[1].image == 1 && plan.shots[1].step == 3 && plan.shots[1].Rows() == 121, "an image from an earlier frame is read back, a texture is not");
+	Check(FrameCensus::WriterHashes(plan).empty(), "a write without a shader names none");
+
+	std::vector<uint32_t> rows(7 * 121);
+	std::iota(rows.begin(), rows.end(), 0u);
+	const auto            bytes = FrameCensus::SampleColumns(plan.shots[1], 4, {reinterpret_cast<const uint8_t*>(rows.data()), rows.size() * 4});
+	std::vector<uint32_t> sample(bytes.size() / 4);
+	std::memcpy(sample.data(), bytes.data(), bytes.size());
+	Check(sample.size() == 3 * 121 && sample[0] == 0 && sample[1] == 3 && sample[2] == 6 && sample[3] == 7 && sample.back() == 7 * 121 - 1, "a sample keeps every third texel of its rows");
+
+	FrameCensus::RequestCapture();
+	(void)recorder.EndFrame(3);
+	Check(recorder.Recording(), "the key starts a capture with the next frame");
+	{
+		const FrameCensus::WriterScope scope("CS", 0x7);
+		recorder.NoteRead(history);
+		recorder.NoteWritten(screen);
+	}
+	const auto asked = recorder.EndFrame(4);
+	Check(!recorder.Recording() && Find(asked, 1).order == 0 && Find(asked, 2).order == 1, "one key press is one frame, read images are numbered after the written ones");
+	Check(FrameCensus::WriterHashes(recorder.Plan(4, asked, 1 << 24)) == std::vector<uint64_t> {7}, "the shaders of the images read back are named");
+}
+
 static std::string ReadAll(const std::filesystem::path& path) {
 	std::ifstream file(path, std::ios::binary);
 	return {std::istreambuf_iterator<char>(file), {}};
+}
+
+static void TestGreenShare() {
+	const auto root = std::filesystem::temp_directory_path() / "kyty_frame_census_green";
+	std::filesystem::remove_all(root);
+	{
+		const std::array<std::array<uint8_t, 4>, 3> colours = {{{100, 100, 100, 255}, {200, 0, 100, 255}, {0, 0, 0, 255}}};
+		FrameCensus::Recorder                       recorder;
+		(void)recorder.EndFrame(FrameCensus::FirstFrame - 1);
+		{
+			const FrameCensus::WriterScope scope("PS", 0xd);
+			for (uint32_t i = 0; i < colours.size(); i++) {
+				recorder.NoteWritten(MakeImage(i, 7 + i));
+			}
+		}
+		auto                 capture = recorder.Plan(600, recorder.EndFrame(FrameCensus::FirstFrame), 1 << 20);
+		std::vector<uint8_t> data(capture.bytes);
+		for (const auto& shot: capture.shots) {
+			for (uint64_t i = 0; i < shot.size; i++) {
+				data[shot.offset + i] = colours[shot.image][i % 4];
+			}
+		}
+		capture.data = data;
+		FrameCensus::Analyst analyst(root);
+		Check(analyst.Claim(), "the analyst is free");
+		analyst.Submit(std::move(capture));
+		analyst.Finish();
+		const auto lines = ReadAll(analyst.Folder() / "census.txt");
+		Check(Has(lines, "c3=1/1/1 green=1.00 step=1 ") && Has(lines, "c3=1/1/1 green=0.00 step=1 ") && Has(lines, "c2=0/0/0 c3=1/1/1 step=1 "),
+		      "each colour image tells its share of green, a black one has none");
+	}
+	std::filesystem::remove_all(root);
 }
 
 static void TestAnalyst() {
@@ -456,14 +525,14 @@ static void TestAnalyst() {
 		          Has(lines, "[FRAME] unread frame=600 image=0x0000004000 32x32 R32Sfloat level=1/2 layers=1 writer=CS_000000000000000b reason=bytes "),
 		      "what was not read back is named with the reason");
 		Check(Has(lines, "[FRAME] frame=600 image=0x0000004000 64x64 R32Sfloat level=0/2 layers=1 writer=CS_000000000000000b texels=4096 nan=0 inf=0 zero=0 "
-		                 "dark_tiles=0/64 zero_tiles=0 bands=0.00@0/16 banded=0/1 outside=none c0=2/2/2 "
+		                 "dark_tiles=0/64 zero_tiles=0 bands=0.00@0/16 banded=0/1 outside=none c0=2/2/2 step=1 "
 		                 "picture=f600_00_CS_000000000000000b_0000004000.png marks=none order=0 last_step=0 pending=none writers=0:CS_000000000000000b\n"),
 		      "an image line holds numbers, picture and writers");
 		Check(Has(lines, "image=0x0000004000 32x32 R32Sfloat level=1/2 layers=1 writer=CS_000000000000000b texels=1024 nan=0 inf=0 zero=1 ") &&
-		          Has(lines, " outside=1 c0=0/1.998/2 picture=f600_00_CS_000000000000000b_0000004000_m1.png "),
+		          Has(lines, " outside=1 c0=0/1.998/2 step=1 picture=f600_00_CS_000000000000000b_0000004000_m1.png "),
 		      "a mip has a line and a picture of its own");
 		Check(Has(lines, "image=0x0000005000 20x16x3 R32Sfloat level=0/1 layers=1 writer=CS_000000000000000c texels=960 nan=320 inf=0 zero=20 dark_tiles=20/960 zero_tiles=20 ") &&
-		          Has(lines, " banded=0/3 outside=none c0=0/0.4844/0.5 picture=f600_01_CS_000000000000000c_0000005000_slices.png "
+		          Has(lines, " banded=0/3 outside=none c0=0/0.4844/0.5 step=1 picture=f600_01_CS_000000000000000c_0000005000_slices.png "
 		                     "marks=f600_01_CS_000000000000000c_0000005000_slices_marks.png order=1 "),
 		      "a volume has one line for all slices");
 		Check(Has(lines, "[FRAME] slice frame=600 image=0x0000005000 order=1 level=0 z=1 nan=0 inf=0 zero=20 zero_rows=0.50/0.00/0.00/0.00/0.00/0.00/0.00/0.00 bands=0.00@0/16 c0=0/0.4688/0.5\n") &&
@@ -493,7 +562,9 @@ int main() {
 	TestWriters();
 	TestPlan();
 	TestDetails();
+	TestSamples();
 	TestAnalyst();
+	TestGreenShare();
 
 	std::printf(g_failures == 0 ? "frame_census_tests: all passed\n" : "frame_census_tests: %d failed\n", g_failures);
 	return g_failures == 0 ? 0 : 1;

@@ -2314,7 +2314,8 @@ bool TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
-	if (auto use = m_census.EndFrame(tick); FrameCensus::IsCaptureFrame(tick)) {
+	const bool captures = m_census.Recording();
+	if (auto use = m_census.EndFrame(tick); captures) {
 		CaptureFrameCensus(tick, std::move(use));
 	}
 	m_volumes.SetFrame(tick);
@@ -2542,6 +2543,7 @@ void TextureCache::CaptureFrameCensus(uint64_t frame, FrameCensus::FrameUse use)
 		} else if (image->backing.samples != 1) {
 			used.unread = "samples";
 		}
+		used.kept    = used.writes.empty() && image->IsGpuModified();
 		used.pending = image->IsBufferModified()       ? "buffer"
 		               : image->IsDefinitelyCpuDirty() ? "memory"
 		                                               : "none";
@@ -2557,13 +2559,21 @@ void TextureCache::CaptureFrameCensus(uint64_t frame, FrameCensus::FrameUse use)
 		                                           FrameCensus::MaxCaptureBytes);
 	}
 	for (const auto& shot: capture.shots) {
-		vk::BufferImageCopy copy {};
-		copy.bufferOffset     = shot.offset;
-		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, shot.level, 0, 1};
-		copy.imageExtent      = shot.extent;
+		std::vector<vk::BufferImageCopy> copies(shot.step == 1 ? 1 : shot.Rows());
+		for (uint32_t row = 0; row < copies.size(); row++) {
+			auto& copy            = copies[row];
+			copy.bufferOffset     = shot.offset + shot.size / copies.size() * row;
+			copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, shot.level, 0, 1};
+			copy.imageOffset      = vk::Offset3D {0, static_cast<int32_t>(row * shot.step), 0};
+			copy.imageExtent      = shot.extent;
+			if (shot.step != 1) {
+				copy.imageExtent.height = 1;
+			}
+		}
 		m_slot_images[ImageId {capture.use.images[shot.image].index}].Download(
-		    {&copy, 1}, m_census_buffer->Handle(), shot.offset, shot.size);
+		    copies, m_census_buffer->Handle(), shot.offset, shot.size);
 	}
+	Common::ShaderFinder::Get().SaveWhenUsed(FrameCensus::WriterHashes(capture));
 	vk::BufferMemoryBarrier barrier {};
 	barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
 	barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;

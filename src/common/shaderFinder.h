@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // [LAB] Leaves out one shader after another, so a tester sees which one draws an artifact.
@@ -50,7 +51,7 @@ public:
 			return false;
 		}
 		std::lock_guard lock(m_mutex);
-		if (hash == m_save) {
+		if (hash == m_save || (!m_wanted.empty() && m_wanted.erase(hash) != 0)) {
 			Save(pixel, hash, code);
 		}
 		auto [entry, added] = m_seen.try_emplace(Key {pixel, hash});
@@ -60,6 +61,16 @@ public:
 		entry->second.used = Clock::now();
 		return m_active && !m_list.empty() && m_list[m_index].pixel == pixel &&
 		       m_list[m_index].hash == hash;
+	}
+
+	// Saves each of these shaders once, the next time it is used.
+	void SaveWhenUsed(const std::vector<uint64_t>& hashes) {
+		std::lock_guard lock(m_mutex);
+		for (const auto hash: hashes) {
+			if (m_asked.insert(hash).second) {
+				m_wanted.insert(hash);
+			}
+		}
 	}
 
 	void StartOrPause() {
@@ -226,6 +237,8 @@ private:
 	std::vector<Key>                           m_list;
 	std::unordered_map<uint64_t, Binary>       m_binaries;
 	uint64_t                                   m_save   = 0;
+	std::unordered_set<uint64_t>               m_asked;
+	std::unordered_set<uint64_t>               m_wanted;
 	size_t                                     m_index  = 0;
 	bool                                       m_active = false;
 	bool                                       m_runs   = false;

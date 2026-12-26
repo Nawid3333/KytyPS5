@@ -92,6 +92,13 @@
         const auto bytes = texels.size() * sizeof(u32);
         uploads.push_back(CreateHostBuffer(name, bytes, vk::BufferUsageFlagBits::eTransferSrc, texels));
         cache.GetImage(id).Upload(copies, uploads.back().buffer, 0, bytes);
+        const u32 step = volume ? 1 : (extent.height + FrameCensus::SampledHeight - 1) / FrameCensus::SampledHeight;
+        if (step != 1) {
+          std::vector<u32> rows;
+          for (u32 y = 0; y < extent.height; y += step)
+            rows.insert(rows.end(), levels[0].begin() + y * extent.width, levels[0].begin() + (y + 1) * extent.width);
+          levels[0] = std::move(rows);
+        }
         images.push_back({stage, std::move(levels)});
       };
 
@@ -138,6 +145,9 @@
       write("volume", 0x100000, Prospero::BufferFormat::k16_16_16_16Float,
             vk::Format::eR16G16B16A16Sfloat, {20, 12, 9}, 1, linear, true, fog);
 
+      write("every third row", 0x140000, Prospero::BufferFormat::k8_8_8_8UNorm, vk::Format::eR8G8B8A8Unorm,
+            {64, 400, 1}, 1, linear, false, {pattern(64 * 400, 20000)});
+
       auto source = MakeTilingImage(Prospero::BufferFormat::k32UInt, side, side, 1, 1, linear, 0, false);
       std::vector<u32> filled(side * side * side);
       for (u32 y = 0; y < side; ++y) {
@@ -183,7 +193,7 @@
       std::snprintf(writer, sizeof(writer), "CS_%016" PRIx64, static_cast<uint64_t>(hash));
       const std::string shader = writer;
       for (const auto &line : std::vector<std::string>{
-               "[FRAME] capture frame=600 images=6 shots=10 left=0 passes=6 ",
+               "[FRAME] capture frame=600 images=7 shots=11 left=0 passes=7 ",
                " 64x32 R32Sfloat level=0/4 layers=1 writer=CS_0000000000000001 texels=2048 nan=0 inf=0 zero=0 ",
                " 16x8 R32Sfloat level=2/4 layers=1 writer=CS_0000000000000001 texels=128 nan=0 inf=0 zero=1 ",
                " outside=1 c0=0/",
@@ -195,7 +205,8 @@
                " level=0 z=3 nan=1 inf=0 zero=0 ", " level=0 z=4 nan=0 inf=1 zero=0 ",
                " level=0 z=8 nan=0 inf=0 zero=40 zero_rows=0.00/0.00/1.00/0.00/0.00/0.00/0.00/0.00 ",
                " 4x4x4 R32Uint level=0/1 layers=1 writer=" + shader + " texels=64 nan=0 inf=0 zero=0 ",
-               " step=5 " + shader + " passes=1 reads=0x0206df0000:4x4:R32Uint\n"}) {
+               " 64x400 R8G8B8A8Unorm level=0/1 layers=1 writer=CS_0000000000000006 texels=2948 ", " step=3 picture=",
+               " step=6 " + shader + " passes=1 reads=0x0206df0000:4x4:R32Uint\n"}) {
         Require(name, "lines", lines.find(line) != std::string::npos, "census.txt lacks \"" + line + "\":\n" + lines);
       }
       std::ifstream raw(folder / "texels.txt", std::ios::binary);

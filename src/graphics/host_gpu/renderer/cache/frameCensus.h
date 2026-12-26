@@ -35,8 +35,9 @@ inline constexpr uint32_t PictureMaxWidth  = 320;
 inline constexpr uint32_t PictureMinSide   = 16;
 inline constexpr uint32_t RawMaxSide       = 64; // of a level whose texels are written out
 inline constexpr uint64_t FirstFrame       = 600;
-inline constexpr uint64_t FrameInterval    = 900;
-inline constexpr uint32_t MaxCaptures      = 60;
+inline constexpr uint64_t FrameInterval    = 1800;
+inline constexpr uint32_t MaxCaptures      = 6;   // without the key
+inline constexpr uint32_t SampledHeight    = 180; // of a level that is not read back in full
 inline constexpr uint64_t MaxCaptureBytes  = 128ull << 20u;
 inline constexpr double   DarkFraction     = 0.05;
 inline constexpr double   BrightImageFloor = 0.02;
@@ -91,6 +92,7 @@ struct UsedImage {
 	uint32_t              order   = 0;       // among the written images, by first write
 	const char*           unread  = nullptr; // why it cannot be read back
 	const char*           pending = "none";  // where newer content waits for the next use
+	bool                  kept    = false;   // only read, with what the GPU wrote before this frame
 };
 
 // A draw or dispatch (its stage and shader), or a write of the emulator itself (its name).
@@ -121,8 +123,11 @@ struct Shot {
 	uint32_t     image  = 0; // its place in FrameUse::images
 	uint32_t     level  = 0;
 	vk::Extent3D extent = {1, 1, 1};
+	uint32_t     step   = 1; // every step-th row is read back, every step-th texel of it is used
 	uint64_t     offset = 0;
 	uint64_t     size   = 0;
+
+	[[nodiscard]] uint32_t Rows() const { return (extent.height + step - 1) / step; }
 };
 
 struct Capture {
@@ -159,6 +164,14 @@ struct Capture {
 [[nodiscard]] std::vector<Writer> Writers(const FrameUse& use, const UsedImage& image);
 [[nodiscard]] std::string         WriterList(std::span<const Writer> writers);
 [[nodiscard]] std::string         ReadList(const FrameUse& use, const Writer& writer);
+// The shaders that wrote the images a capture reads back.
+[[nodiscard]] std::vector<uint64_t> WriterHashes(const Capture& capture);
+// The texels of a sampled level, without the columns that are left out.
+[[nodiscard]] std::vector<uint8_t> SampleColumns(const Shot& shot, uint32_t texel_size,
+                                                 std::span<const uint8_t> data);
+
+// Captures the next frame that begins. Any thread.
+void RequestCapture();
 
 [[nodiscard]] constexpr bool IsCaptureFrame(uint64_t frame) {
 	return frame >= FirstFrame && (frame - FirstFrame) % FrameInterval == 0 &&

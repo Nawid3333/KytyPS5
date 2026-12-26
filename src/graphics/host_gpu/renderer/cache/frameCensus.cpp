@@ -294,22 +294,37 @@ template <typename Name>
 		values +=
 		    fmt::format(" c{}={:.4g}/{:.4g}/{:.4g}", c, stats.low[c], stats.mean[c], stats.high[c]);
 	}
+	// The mean of green over the mean of red and blue: grey gives 1, a picture without green 0.
+	if (const auto others = (stats.mean[0] + stats.mean[2]) / 2; stats.channels >= 3 && others > 0) {
+		values += fmt::format(" green={:.2f}", stats.mean[1] / others);
+	}
 	return values;
+}
+
+[[nodiscard]] std::string LastWriter(const FrameUse& use, const UsedImage& image) {
+	if (image.writes.empty()) {
+		return "kept";
+	}
+	const auto& last = use.passes[image.writes.back()];
+	return ShaderName(last.name, last.hash);
 }
 
 [[nodiscard]] std::string Describe(const Capture& capture, const UsedImage& image,
                                    const Shot& shot) {
-	const auto& last = capture.use.passes[image.writes.back()];
 	return fmt::format("frame={} image=0x{:010x} {} {} level={}/{} layers={} writer={}",
 	                   capture.frame, image.address, ExtentName(image, shot.extent),
 	                   vk::to_string(image.format), shot.level, image.levels, image.layers,
-	                   ShaderName(last.name, last.hash));
+	                   LastWriter(capture.use, image));
 }
 
 [[nodiscard]] std::string Trail(const UsedImage& image, std::span<const Writer> writers) {
-	return fmt::format("order={} last_step={} pending={} writers={}", image.order,
-	                   image.writes.back(), image.pending, WriterList(writers));
+	return fmt::format(
+	    "order={} last_step={} pending={} writers={}", image.order,
+	    image.writes.empty() ? std::string("none") : std::to_string(image.writes.back()),
+	    image.pending, writers.empty() ? std::string("none") : WriterList(writers));
 }
+
+std::atomic<bool> g_requested = false;
 
 void WritePng(const std::filesystem::path& path, const Picture& picture) {
 	std::vector<uint8_t> bytes;
@@ -647,6 +662,38 @@ std::string ReadList(const FrameUse& use, const Writer& writer) {
 	return list.empty() ? "none" : list;
 }
 
+std::vector<uint64_t> WriterHashes(const Capture& capture) {
+	std::vector<uint64_t> hashes;
+	for (const auto& shot: capture.shots) {
+		for (const auto step: capture.use.images[shot.image].writes) {
+			hashes.push_back(capture.use.passes[step].hash);
+		}
+	}
+	std::sort(hashes.begin(), hashes.end());
+	hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
+	std::erase(hashes, 0u);
+	return hashes;
+}
+
+std::vector<uint8_t> SampleColumns(const Shot& shot, uint32_t texel_size,
+                                   std::span<const uint8_t> data) {
+	const uint32_t       columns = (shot.extent.width + shot.step - 1) / shot.step;
+	std::vector<uint8_t> texels;
+	texels.reserve(size_t {columns} * shot.Rows() * texel_size);
+	for (uint32_t row = 0; row < shot.Rows(); row++) {
+		for (uint32_t column = 0; column < columns; column++) {
+			const size_t place = size_t {row} * shot.extent.width + size_t {column} * shot.step;
+			const auto   texel = data.subspan(place * texel_size, texel_size);
+			texels.insert(texels.end(), texel.begin(), texel.end());
+		}
+	}
+	return texels;
+}
+
+void RequestCapture() {
+	g_requested = true;
+}
+
 WriterScope::WriterScope(const char* stage, uint64_t hash)
     : m_stage(g_stage), m_hash(g_hash), m_scope(g_scope) {
 	g_stage = stage;
@@ -723,7 +770,11 @@ FrameUse Recorder::EndFrame(uint64_t frame) {
 	auto use = std::exchange(m_use, {});
 	m_places.clear();
 	m_scope     = 0;
-	m_recording = IsCaptureFrame(frame + 1);
+	const bool requested = g_requested.exchange(false);
+	m_recording          = requested || IsCaptureFrame(frame + 1);
+	if (requested) {
+		Log::WriteToConsoleAndLog(fmt::format("[FRAME] F9 at frame {}\n", frame + 1));
+	}
 	std::vector<UsedImage*> written;
 	for (auto& image: use.images) {
 		if (!image.writes.empty()) {
@@ -736,6 +787,12 @@ FrameUse Recorder::EndFrame(uint64_t frame) {
 	for (uint32_t order = 0; order < written.size(); order++) {
 		written[order]->order = order;
 	}
+	auto order = static_cast<uint32_t>(written.size());
+	for (auto& image: use.images) {
+		if (image.writes.empty()) {
+			image.order = order++;
+		}
+	}
 	return use;
 }
 
@@ -746,7 +803,7 @@ Capture Recorder::Plan(uint64_t frame, FrameUse use, uint64_t max_bytes) {
 	std::vector<Shot> others;
 	for (uint32_t place = 0; place < images.size(); place++) {
 		const auto& image = images[place];
-		if (image.writes.empty() || image.unread != nullptr) {
+		if ((image.writes.empty() && !image.kept) || image.unread != nullptr) {
 			continue;
 		}
 		for (uint32_t level = 0; level < image.levels; level++) {
@@ -755,7 +812,10 @@ Capture Recorder::Plan(uint64_t frame, FrameUse use, uint64_t max_bytes) {
 			           .extent = {std::max(image.extent.width >> level, 1u),
 			                      std::max(image.extent.height >> level, 1u),
 			                      std::max(image.extent.depth >> level, 1u)}};
-			shot.size = uint64_t {shot.extent.width} * shot.extent.height * shot.extent.depth *
+			if (!image.volume) {
+				shot.step = (shot.extent.height + SampledHeight - 1) / SampledHeight;
+			}
+			shot.size = uint64_t {shot.extent.width} * shot.Rows() * shot.extent.depth *
 			            vk::blockSize(image.format);
 			(image.volume || image.levels > 1 ? details : others).push_back(shot);
 		}
@@ -838,7 +898,7 @@ void Analyst::Run(const Capture& capture) {
 	}
 	std::vector<const UsedImage*> written;
 	for (const auto& image: capture.use.images) {
-		if (!image.writes.empty()) {
+		if (!image.writes.empty() || image.kept) {
 			written.push_back(&image);
 		}
 	}
@@ -885,17 +945,24 @@ void Analyst::Run(const Capture& capture) {
 
 void Analyst::ReportShot(const Capture& capture, const Shot& shot,
                          std::span<const Writer> writers) {
-	const auto& image      = capture.use.images[shot.image];
-	const auto  data       = capture.data.subspan(shot.offset, shot.size);
-	const auto  slice_size = shot.size / shot.extent.depth;
-	const auto  place      = Describe(capture, image, shot);
+	const auto&          image  = capture.use.images[shot.image];
+	const auto           place  = Describe(capture, image, shot);
+	auto                 data   = capture.data.subspan(shot.offset, shot.size);
+	auto                 extent = shot.extent;
+	std::vector<uint8_t> sample;
+	if (shot.step != 1) {
+		sample = SampleColumns(shot, static_cast<uint32_t>(vk::blockSize(image.format)), data);
+		data   = sample;
+		extent = vk::Extent3D {(extent.width + shot.step - 1) / shot.step, shot.Rows(), 1};
+	}
+	const auto slice_size = data.size() / extent.depth;
 	if (!image.volume && std::max(shot.extent.width, shot.extent.height) <= RawMaxSide) {
 		m_texels << fmt::format("[TEXELS] {} order={}\n", place, image.order)
 		         << RawTexels(image.format, shot.extent, data) << std::flush;
 	}
 	std::vector<Stats> slices;
-	for (uint32_t z = 0; z < shot.extent.depth; z++) {
-		slices.push_back(Analyze(image.format, shot.extent.width, shot.extent.height,
+	for (uint32_t z = 0; z < extent.depth; z++) {
+		slices.push_back(Analyze(image.format, extent.width, extent.height,
 		                         data.subspan(z * slice_size, slice_size),
 		                         image.volume ? 1u : TileSize));
 	}
@@ -905,9 +972,8 @@ void Analyst::ReportShot(const Capture& capture, const Shot& shot,
 		return;
 	}
 	const auto save = [&](const char* kind, const Picture& picture) {
-		const auto& last = capture.use.passes[image.writes.back()];
-		const auto  name = fmt::format("f{}_{:02}_{}_{:010x}{}{}{}.png", capture.frame, image.order,
-		                               ShaderName(last.name, last.hash), image.address,
+		const auto name = fmt::format("f{}_{:02}_{}_{:010x}{}{}{}.png", capture.frame, image.order,
+		                               LastWriter(capture.use, image), image.address,
 		                               shot.level == 0 ? "" : fmt::format("_m{}", shot.level),
 		                               image.volume ? "_slices" : "", kind);
 		WritePng(m_folder / name, picture);
@@ -916,14 +982,15 @@ void Analyst::ReportShot(const Capture& capture, const Shot& shot,
 	std::string picture = "none";
 	std::string marks   = "none";
 	if (std::min(shot.extent.width, shot.extent.height) >= PictureMinSide) {
-		picture = save("", MakePicture(image.format, shot.extent, data));
+		picture = save("", MakePicture(image.format, extent, data));
 		if (stats.nan + stats.inf != 0) {
-			marks = save("_marks", MakeMarks(image.format, shot.extent, data));
+			marks = save("_marks", MakeMarks(image.format, extent, data));
 		}
 	}
 	std::string outside = "none";
 	for (const auto& above: capture.shots) {
-		if (above.image == shot.image && above.level + 1 == shot.level) {
+		if (above.image == shot.image && above.level + 1 == shot.level && above.step == 1 &&
+		    shot.step == 1) {
 			outside = std::to_string(CountOutside(image.format, above.extent,
 			                                      capture.data.subspan(above.offset, above.size),
 			                                      shot.extent, data));
@@ -933,10 +1000,10 @@ void Analyst::ReportShot(const Capture& capture, const Shot& shot,
 		return slice.bands.spread >= BandSpread;
 	});
 	Line(fmt::format("[FRAME] {} texels={} nan={} inf={} zero={} dark_tiles={}/{} zero_tiles={} "
-	                 "bands={:.2f}@{}/{} banded={}/{} outside={}{} picture={} marks={} {}\n",
+	                 "bands={:.2f}@{}/{} banded={}/{} outside={}{} step={} picture={} marks={} {}\n",
 	                 place, stats.texels, stats.nan, stats.inf, stats.zero, stats.dark_tiles,
 	                 stats.tiles, stats.zero_tiles, stats.bands.spread, stats.bands.row,
-	                 stats.bands.period, banded, slices.size(), outside, Values(stats), picture,
+	                 stats.bands.period, banded, slices.size(), outside, Values(stats), shot.step, picture,
 	                 marks, Trail(image, writers)));
 	for (size_t z = 0; z < slices.size() && image.volume; z++) {
 		const auto& slice = slices[z];
