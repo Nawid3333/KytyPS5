@@ -800,7 +800,8 @@ void EmitProgram(EmitterState& state) {
 		                                     ConstantU32(state, LdsDwordCount(state)));
 	}
 	EmitMemoryBindings(state);
-	if (program.info.uses_lds && ShaderWorkgroupInput(program.stage, state.input_info) != nullptr) {
+	if (state.profile.shared_order && program.info.uses_lds &&
+	    ShaderWorkgroupInput(program.stage, state.input_info) != nullptr) {
 		state.shared_order_fences = FindSharedOrderFences(program);
 	}
 	if (program.blocks.empty()) {

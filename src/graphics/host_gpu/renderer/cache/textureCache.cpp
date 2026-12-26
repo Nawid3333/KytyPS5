@@ -5,8 +5,10 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/fidelityCensus.h"
+#include "common/labSwitch.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/shaderFinder.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -878,7 +880,9 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	const bool shared_image = heap || cached.heap_refs.load(std::memory_order_relaxed) != 0u ||
 	                          cached.binding.is_bound || cached.binding.is_target;
 	const bool maybe_stale  = cached.IsGpuModified() && cached.IsMaybeCpuDirty();
-	const bool own_extent = !merged_id && other_extent && !shared_image && !maybe_stale &&
+	static const bool extent_rule = Lab::On("extent");
+	const bool own_extent = extent_rule && !merged_id && other_extent && !shared_image &&
+	                        !maybe_stale &&
 	                        (binding == BindingType::Texture || binding == BindingType::Storage) &&
 	                        CanDownload(cached);
 	const bool other_height = own_extent && !requested.IsVolume() && !requested.IsDepth() &&

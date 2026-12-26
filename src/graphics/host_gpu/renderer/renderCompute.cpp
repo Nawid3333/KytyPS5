@@ -5,6 +5,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/fidelityCensus.h"
+#include "common/labSwitch.h"
 #include "common/shaderFinder.h"
 #include "common/file.h"
 #include "common/logging/log.h"
@@ -247,11 +248,11 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	}
 	const bool image_clear =
 	    cache.ClearImageFromBuffer(command, descriptor.Base48(), size, packed_clear);
-	if (image_clear) {
+	if (image_clear && Lab::On("fill")) {
 		m_context.GetBufferCache().FillClearedImage(descriptor.Base48(), size, packed_clear);
 		LogImageFill(cache, descriptor.Base48(), size, packed_clear,
 		             input.stage.module->info.shader_hash);
-	} else {
+	} else if (!image_clear) {
 		// CPU fills invalidate overlapping cached images. Preserve the native dispatch for
 		// partial or ambiguous image backings, including pooled metadata aliases.
 		if ((descriptor.Base48() & 3u) != 0 ||

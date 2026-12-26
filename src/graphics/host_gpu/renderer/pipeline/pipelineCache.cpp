@@ -7,6 +7,7 @@
 #include "common/fidelityCensus.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#include "common/labSwitch.h"
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -213,6 +214,7 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	return {.maintenance8             = graphics.maintenance8_enabled,
 	        .native_float_min_max     = graphics.physical_device_properties.vendorID == 0x1002u,
 	        .fence_joins_workgroup    = graphics.fence_joins_workgroup,
+	        .shared_order             = Lab::On("order"),
 	        .device_clock_period_ps   = graphics.device_clock_period_ps,
 	        .robust_buffer_access     = graphics.robust_buffer_access_enabled,
 	        .r8_srgb_views            = graphics.r8_srgb_views,
