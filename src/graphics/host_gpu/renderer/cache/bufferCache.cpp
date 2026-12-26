@@ -585,6 +585,7 @@ void BufferCache::FillClearedImage(uint64_t vaddr, uint64_t size, uint32_t value
 		m_scheduler.WaitPriorityOperations(tick);
 	}
 	InvalidateMemory(vaddr, size);
+	m_scheduler.Context().GetImageHeap().InvalidateMemory(vaddr, size);
 	std::array<uint32_t, CACHING_PAGESIZE / sizeof(uint32_t)> block;
 	block.fill(value);
 	for (uint64_t offset = 0; offset < size; offset += sizeof(block)) {

@@ -7032,6 +7032,17 @@ public:
       Require(name, "frame aging",
               !TextureCacheTestAccess::Contains(textures, released[0]),
               "an alias kept a heap image unused for 17 frames");
+      const auto null_table = [&] {
+        const auto &slots = ImageHeapTestAccess::Slots(heap, ImageHeapTestAccess::MemoryCount(heap) - 1u);
+        return std::ranges::all_of(slots, [](uint32_t slot) { return slot == 0u; });
+      };
+      Require(name, "table before a fill", acquire(sampled) && !null_table(),
+              "the table to fill held no descriptor");
+      draw();
+      context.GetBufferCache().FillClearedImage(table, table_size, 0u);
+      Require(name, "table after a fill", acquire(sampled) && null_table(),
+              "a fill taken as an image clear left the old descriptors of a table in its range");
+      draw();
       context.UnmapMemory(base, idle_table - base);
       scheduler.Finish();
       device.destroyPipelineLayout(layout, nullptr);
@@ -59047,6 +59058,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--fill-over-image-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckComputeFillOverImage();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--image-heap-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckResidentImageHeap();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--image-edge-only") == 0) {
