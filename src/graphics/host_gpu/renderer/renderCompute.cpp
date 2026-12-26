@@ -38,6 +38,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -167,6 +168,22 @@ static void NoteHtileUse(const ShaderComputeInputInfo& input, TextureCache& cach
 	}
 }
 
+// [LAB] Names each range whose fill a cached image takes as its clear, once per run.
+static void LogImageFill(TextureCache& cache, uint64_t address, uint64_t size, uint32_t value,
+                         uint64_t shader) {
+	constexpr size_t                               MaxLines = 256;
+	static std::set<std::pair<uint64_t, uint64_t>> logged;
+	if (logged.size() >= MaxLines || !logged.emplace(address, size).second) {
+		return;
+	}
+	const auto id     = cache.FindImageFromRange(address, size, false);
+	const auto extent = id ? cache.GetImage(id).info.extent : vk::Extent3D {};
+	Log::WriteToConsoleAndLog(
+	    fmt::format("[FILL] a cached image takes a fill as its clear: addr=0x{:012x} size=0x{:x} "
+	                "image={}x{}x{} value=0x{:08x} CS_{:016x}\n",
+	                address, size, extent.width, extent.height, extent.depth, value, shader));
+}
+
 bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
                                           CommandBuffer& command, uint32_t group_x,
                                           uint32_t group_y, uint32_t group_z, uint32_t mode) {
@@ -232,6 +249,8 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	    cache.ClearImageFromBuffer(command, descriptor.Base48(), size, packed_clear);
 	if (image_clear) {
 		m_context.GetBufferCache().FillClearedImage(descriptor.Base48(), size, packed_clear);
+		LogImageFill(cache, descriptor.Base48(), size, packed_clear,
+		             input.stage.module->info.shader_hash);
 	} else {
 		// CPU fills invalidate overlapping cached images. Preserve the native dispatch for
 		// partial or ambiguous image backings, including pooled metadata aliases.
